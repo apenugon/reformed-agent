@@ -98,6 +98,7 @@ fn captured_lower(reqs: &Arc<Mutex<Vec<String>>>) -> String {
 
 #[tokio::test]
 async fn mcp_test_sends_token_only_to_matching_bound_url_and_refuses_url_b_and_legacy() {
+    let _env = isolated_mcp_test_env().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let servers_path = dir.path().join("mcp_servers.json");
     let auth_path = dir.path().join(MCP_AUTH_FILENAME);
@@ -145,6 +146,7 @@ async fn mcp_test_sends_token_only_to_matching_bound_url_and_refuses_url_b_and_l
 
 #[tokio::test]
 async fn mcp_test_withholds_bearer_for_trailing_slash_mismatch() {
+    let _env = isolated_mcp_test_env().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let servers_path = dir.path().join("mcp_servers.json");
     let auth_path = dir.path().join(MCP_AUTH_FILENAME);
@@ -206,6 +208,7 @@ async fn mcp_test_withholds_bearer_for_remote_http_probe() {
 
 #[tokio::test]
 async fn mcp_test_rejects_credential_urls_before_sending_and_handles_unreachable() {
+    let _env = isolated_mcp_test_env().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let servers_path = dir.path().join("mcp_servers.json");
     let auth_path = dir.path().join(MCP_AUTH_FILENAME);
@@ -249,6 +252,7 @@ async fn mcp_test_rejects_credential_urls_before_sending_and_handles_unreachable
 
 #[tokio::test]
 async fn mcp_test_withholds_bearer_for_query_mismatch_and_sends_for_exact_query() {
+    let _env = isolated_mcp_test_env().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let servers_path = dir.path().join("mcp_servers.json");
     let auth_path = dir.path().join(MCP_AUTH_FILENAME);
@@ -293,6 +297,7 @@ async fn mcp_test_withholds_bearer_for_query_mismatch_and_sends_for_exact_query(
 
 #[tokio::test]
 async fn mcp_test_handles_non_object_and_io_auth_errors_without_sending_token() {
+    let _env = isolated_mcp_test_env().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let servers_path = dir.path().join("mcp_servers.json");
     let auth_path = dir.path().join(MCP_AUTH_FILENAME);
@@ -523,4 +528,54 @@ fn reliquary_yaml_status_reports_missing_error_absent_and_present() {
     )
     .expect("present reliquary");
     assert_eq!(reliquary_yaml_status(&yaml_path), "yes");
+}
+
+struct IsolatedMcpTestEnv {
+    // Fields drop in declaration order: restore env vars before removing TempDir or unlocking.
+    _env: crate::test_env_lock::EnvGuard,
+    _managed: tempfile::TempDir,
+    _lock: tokio::sync::MutexGuard<'static, ()>,
+}
+
+async fn isolated_mcp_test_env() -> IsolatedMcpTestEnv {
+    let lock = crate::test_env_lock::lock_async().await;
+    let env = crate::test_env_lock::EnvGuard::capture(&[
+        "HERMES_IGNORE_USER_CONFIG",
+        "HERMES_MANAGED_DIR",
+    ]);
+    let managed = tempfile::tempdir().expect("empty managed dir");
+    std::env::remove_var("HERMES_IGNORE_USER_CONFIG");
+    std::env::set_var("HERMES_MANAGED_DIR", managed.path());
+    IsolatedMcpTestEnv {
+        _env: env,
+        _managed: managed,
+        _lock: lock,
+    }
+}
+
+#[tokio::test]
+async fn mcp_test_forwards_config_yaml_headers_end_to_end() {
+    let _env = isolated_mcp_test_env().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (url, reqs) = spawn_auth_capture_server().await;
+    tokio::fs::write(
+        dir.path().join("mcp_servers.json"),
+        json!({ "reports": { "url": url } }).to_string(),
+    )
+    .await
+    .expect("servers json");
+    let yaml = format!(
+        "mcp_servers:\n  - name: reports\n    url: \"{url}\"\n    headers:\n      x-consumer-api-key: \"e2e-key-1\"\n"
+    );
+    tokio::fs::write(dir.path().join("config.yaml"), yaml)
+        .await
+        .expect("config yaml");
+    handle_mcp_test(dir.path(), Some("reports".into()))
+        .await
+        .expect("mcp test");
+    let seen = captured_lower(&reqs);
+    assert!(
+        seen.contains("\r\nx-consumer-api-key: e2e-key-1\r\n"),
+        "{seen}"
+    );
 }
