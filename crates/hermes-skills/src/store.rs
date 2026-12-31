@@ -4,6 +4,7 @@
 //! Local skill storage: the `SkillStore` trait and `FileSkillStore` implementation.
 
 use std::collections::HashSet;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -23,15 +24,21 @@ use crate::skill::SkillError;
 
 mod frontmatter;
 #[cfg(test)]
+mod perf_tests;
+#[cfg(test)]
 mod security_tests;
 
 pub use frontmatter::MAX_SKILL_NAME_LENGTH;
 use frontmatter::{
-    contained_skill_file, parse_skill_file, read_skill_file_bounded, render_skill_file,
-    run_blocking_io, validate_new_segment, validate_segment, write_skill_file_no_follow,
-    SkillFrontmatter,
+    contained_skill_file, contained_skill_file_sync, parse_skill_file,
+    parse_skill_frontmatter_only, read_open_file_bounded, read_skill_file_bounded,
+    render_skill_file, run_blocking_io, validate_new_segment, validate_segment,
+    write_skill_file_no_follow, SkillFrontmatter,
 };
-pub(crate) use frontmatter::{read_regular_file_bounded_no_follow, MAX_SKILL_META_BYTES};
+pub(crate) use frontmatter::{
+    read_frontmatter_skill_name_no_follow, read_regular_file_bounded_no_follow, split_work_chunks,
+    MAX_SKILL_META_BYTES,
+};
 
 // ---------------------------------------------------------------------------
 // SkillStore trait
@@ -341,12 +348,6 @@ impl SkillStore for FileSkillStore {
     #[instrument(skip(self))]
     async fn list(&self) -> Result<Vec<SkillMeta>, SkillError> {
         let mut metas = Vec::new();
-
-        // Ensure root exists.
-        if !self.skills_dir.exists() {
-            return Ok(metas);
-        }
-
         self.collect_metas(&self.skills_dir, &mut metas).await?;
         Ok(metas)
     }
@@ -448,105 +449,13 @@ impl FileSkillStore {
         dir: &Path,
         metas: &mut Vec<SkillMeta>,
     ) -> Result<(), SkillError> {
-        if !dir.exists() {
-            return Ok(());
-        }
-
-        let root = self.canonical_root().await?;
-        let revoked = RevokedInstalls::read(&[&self.skills_dir]);
-        let mut stack = vec![dir.to_path_buf()];
-        let mut visited = HashSet::new();
-
-        while let Some(current_dir) = stack.pop() {
-            let canonical_current = fs::canonicalize(&current_dir)
-                .await
-                .map_err(|e| SkillError::Io(e.to_string()))?;
-            if !canonical_current.starts_with(&root) {
-                tracing::warn!("Skipping directory outside root: {}", current_dir.display());
-                continue;
-            }
-            if !visited.insert(canonical_current) {
-                continue;
-            }
-
-            let mut entries = fs::read_dir(&current_dir)
-                .await
-                .map_err(|e| SkillError::Io(e.to_string()))?;
-
-            while let Some(entry) = entries
-                .next_entry()
-                .await
-                .map_err(|e| SkillError::Io(e.to_string()))?
-            {
-                let file_name = entry.file_name();
-                let file_name = file_name.to_string_lossy();
-                if Self::is_hidden_name(&file_name) {
-                    continue;
-                }
-
-                let file_type = entry
-                    .file_type()
-                    .await
-                    .map_err(|e| SkillError::Io(e.to_string()))?;
-                if !file_type.is_dir() && !file_type.is_symlink() {
-                    continue;
-                }
-
-                let path = entry.path();
-                let Some(canonical) = resolve_listed_dir(&path).await else {
-                    continue;
-                };
-                let in_root = canonical.starts_with(&root);
-
-                let skill_file = path.join("SKILL.md");
-                if fs::try_exists(&skill_file).await.unwrap_or(false) {
-                    if revoked.refusal(&path).is_some() {
-                        continue;
-                    }
-                    let Some(real) = contained_skill_file(&path, &root).await? else {
-                        continue;
-                    };
-                    let read = read_skill_file_bounded(&real).await;
-                    match read.and_then(|raw| parse_skill_file(&raw)) {
-                        Ok((fm, _)) => {
-                            // Derive category from the parent path relative to skills
-                            // root; a linked skill outside the root takes it from the
-                            // link's location.
-                            let location = if in_root {
-                                canonical.parent().and_then(|p| p.strip_prefix(&root).ok())
-                            } else {
-                                path.parent()
-                                    .and_then(|p| p.strip_prefix(&self.skills_dir).ok())
-                            };
-                            let category = fm.category.or_else(|| {
-                                location.and_then(|rel| {
-                                    let s = rel.to_string_lossy().to_string();
-                                    if s.is_empty() {
-                                        None
-                                    } else {
-                                        Some(s)
-                                    }
-                                })
-                            });
-
-                            metas.push(SkillMeta {
-                                name: fm.name,
-                                category,
-                                description: fm.description,
-                            });
-                        }
-                        Err(e) => {
-                            tracing::warn!("Skipping {}: {}", skill_file.display(), e);
-                        }
-                    }
-                } else if in_root {
-                    stack.push(path);
-                } else {
-                    tracing::warn!("Skipping directory outside root: {}", path.display());
-                }
-            }
-        }
-
+        let skills_dir = self.skills_dir.clone();
+        let target_dir = dir.to_path_buf();
+        let collected = run_blocking_io("skill list worker failed", move || {
+            collect_metas_sync(&skills_dir, &target_dir)
+        })
+        .await?;
+        metas.extend(collected);
         Ok(())
     }
 }
@@ -564,6 +473,251 @@ async fn resolve_listed_dir(path: &Path) -> Option<PathBuf> {
         tracing::warn!("Skipping unreadable entry {}: {}", path.display(), e);
         None
     })
+}
+
+fn rel_category(parent: Option<&Path>, root: &Path) -> Option<String> {
+    let rel = parent?.strip_prefix(root).ok()?;
+    let s = rel.to_string_lossy();
+    (!s.is_empty()).then(|| s.into_owned())
+}
+
+fn resolve_listed_dir_sync(path: &Path) -> Option<PathBuf> {
+    let resolved = (|| {
+        let canonical = std::fs::canonicalize(path)?;
+        let is_dir = std::fs::metadata(&canonical)?.is_dir();
+        Ok::<_, std::io::Error>(is_dir.then_some(canonical))
+    })();
+    resolved.unwrap_or_else(|e| {
+        tracing::warn!("Skipping unreadable entry {}: {}", path.display(), e);
+        None
+    })
+}
+
+fn push_meta_from_open_file(
+    file: std::fs::File,
+    skill_file: &Path,
+    category_fallback: Option<String>,
+    buf: &mut Vec<u8>,
+    metas: &mut Vec<SkillMeta>,
+) {
+    let parsed = read_open_file_bounded(file, skill_file, MAX_SKILL_META_BYTES, buf)
+        .and_then(|()| std::str::from_utf8(buf).map_err(|e| SkillError::Io(e.to_string())))
+        .and_then(parse_skill_frontmatter_only);
+    match parsed {
+        Ok(fm) => metas.push(SkillMeta {
+            name: fm.name,
+            category: fm.category.or(category_fallback),
+            description: fm.description,
+        }),
+        Err(e) => tracing::warn!("Skipping {}: {}", skill_file.display(), e),
+    }
+}
+
+struct MetaWalkState<'a> {
+    root: &'a Path,
+    revoked: &'a RevokedInstalls,
+    buf: Vec<u8>,
+    stack: Vec<PathBuf>,
+    metas: Vec<SkillMeta>,
+}
+
+fn visit_regular_dir_into(
+    path: PathBuf,
+    current_rel: Option<&str>,
+    revoked: &RevokedInstalls,
+    buf: &mut Vec<u8>,
+    stack: &mut Vec<PathBuf>,
+    metas: &mut Vec<SkillMeta>,
+) {
+    let skill_file = path.join("SKILL.md");
+    match hermes_config::open_regular_file_no_follow(&skill_file, &skill_file) {
+        Ok((file, _)) => {
+            if revoked.refusal(&path).is_none() {
+                push_meta_from_open_file(
+                    file,
+                    &skill_file,
+                    current_rel.map(str::to_string),
+                    buf,
+                    metas,
+                );
+            }
+        }
+        Err(err) => handle_missing_or_blocked_skill(path, &skill_file, &err, stack),
+    }
+}
+
+fn handle_missing_or_blocked_skill(
+    path: PathBuf,
+    skill_file: &Path,
+    err: &dyn std::fmt::Display,
+    stack: &mut Vec<PathBuf>,
+) {
+    match std::fs::symlink_metadata(skill_file) {
+        Err(e) if e.kind() == ErrorKind::NotFound => stack.push(path),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if skill_file.try_exists().unwrap_or(false) {
+                let dir_display = path.display();
+                tracing::warn!("Skipping linked skill file outside boundary: {dir_display}");
+            } else {
+                stack.push(path);
+            }
+        }
+        _ => tracing::warn!("Skipping {}: {}", skill_file.display(), err),
+    }
+}
+
+fn visit_regular_chunk(
+    chunk: Vec<PathBuf>,
+    current_rel: Option<&str>,
+    revoked: &RevokedInstalls,
+) -> (Vec<SkillMeta>, Vec<PathBuf>) {
+    let mut buf = Vec::with_capacity(64 * 1024);
+    let mut metas = Vec::new();
+    let mut stack = Vec::new();
+    for path in chunk {
+        visit_regular_dir_into(path, current_rel, revoked, &mut buf, &mut stack, &mut metas);
+    }
+    (metas, stack)
+}
+
+fn visit_regular_batch_parallel(
+    batch: Vec<PathBuf>,
+    current_rel: Option<&str>,
+    revoked: &RevokedInstalls,
+) -> (Vec<SkillMeta>, Vec<PathBuf>) {
+    let chunks = split_work_chunks(batch, 8);
+    let parts: Vec<(Vec<SkillMeta>, Vec<PathBuf>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|chunk| scope.spawn(move || visit_regular_chunk(chunk, current_rel, revoked)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    let (mut all_metas, mut all_stack) = (Vec::new(), Vec::new());
+    for (metas, stack) in parts {
+        all_metas.extend(metas);
+        all_stack.extend(stack);
+    }
+    (all_metas, all_stack)
+}
+
+impl MetaWalkState<'_> {
+    fn flush_regular_batch(&mut self, batch: &mut Vec<PathBuf>, current_rel: Option<&str>) {
+        if batch.is_empty() {
+            return;
+        }
+        let paths = std::mem::take(batch);
+        if paths.len() < 8 {
+            for path in paths {
+                visit_regular_dir_into(
+                    path,
+                    current_rel,
+                    self.revoked,
+                    &mut self.buf,
+                    &mut self.stack,
+                    &mut self.metas,
+                );
+            }
+            return;
+        }
+        let (metas, stack) = visit_regular_batch_parallel(paths, current_rel, self.revoked);
+        self.metas.extend(metas);
+        self.stack.extend(stack);
+    }
+
+    fn visit_symlink_dir(
+        &mut self,
+        path: PathBuf,
+        current_rel: Option<&str>,
+    ) -> Result<(), SkillError> {
+        let Some(canonical) = resolve_listed_dir_sync(&path) else {
+            return Ok(());
+        };
+        let in_root = canonical.starts_with(self.root);
+        let skill_file = path.join("SKILL.md");
+        if skill_file.try_exists().unwrap_or(false) {
+            if self.revoked.refusal(&path).is_some() {
+                return Ok(());
+            }
+            let Some(real) = contained_skill_file_sync(&path, self.root)? else {
+                return Ok(());
+            };
+            let fallback_cat = if in_root {
+                rel_category(canonical.parent(), self.root)
+            } else {
+                current_rel.map(str::to_string)
+            };
+            match hermes_config::open_regular_file_no_follow(&real, &real) {
+                Ok((file, _)) => push_meta_from_open_file(
+                    file,
+                    &skill_file,
+                    fallback_cat,
+                    &mut self.buf,
+                    &mut self.metas,
+                ),
+                Err(e) => tracing::warn!("Skipping {}: {}", skill_file.display(), e),
+            }
+        } else if in_root {
+            self.stack.push(canonical);
+        } else {
+            tracing::warn!("Skipping directory outside root: {}", path.display());
+        }
+        Ok(())
+    }
+
+    fn scan_dir(&mut self, current_dir: &Path) -> Result<(), SkillError> {
+        let current_rel = rel_category(Some(current_dir), self.root);
+        let entries = std::fs::read_dir(current_dir).map_err(|e| SkillError::Io(e.to_string()))?;
+        let mut regular_batch = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| SkillError::Io(e.to_string()))?;
+            if FileSkillStore::is_hidden_name(&entry.file_name().to_string_lossy()) {
+                continue;
+            }
+            let file_type = entry
+                .file_type()
+                .map_err(|e| SkillError::Io(e.to_string()))?;
+            if file_type.is_symlink() {
+                self.flush_regular_batch(&mut regular_batch, current_rel.as_deref());
+                self.visit_symlink_dir(entry.path(), current_rel.as_deref())?;
+            } else if file_type.is_dir() {
+                regular_batch.push(entry.path());
+            }
+        }
+        self.flush_regular_batch(&mut regular_batch, current_rel.as_deref());
+        Ok(())
+    }
+}
+
+fn collect_metas_sync(skills_dir: &Path, dir: &Path) -> Result<Vec<SkillMeta>, SkillError> {
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    std::fs::create_dir_all(skills_dir).map_err(|e| SkillError::Io(e.to_string()))?;
+    let root = std::fs::canonicalize(skills_dir).map_err(|e| SkillError::Io(e.to_string()))?;
+    let canonical_start = std::fs::canonicalize(dir).map_err(|e| SkillError::Io(e.to_string()))?;
+    if !canonical_start.starts_with(&root) {
+        tracing::warn!("Skipping directory outside root: {}", dir.display());
+        return Ok(Vec::new());
+    }
+    let revoked = RevokedInstalls::read(&[skills_dir]);
+    let mut visited = HashSet::new();
+    let mut walk = MetaWalkState {
+        root: &root,
+        revoked: &revoked,
+        buf: Vec::with_capacity(64 * 1024),
+        stack: vec![canonical_start],
+        metas: Vec::new(),
+    };
+    while let Some(current_dir) = walk.stack.pop() {
+        if visited.insert(current_dir.clone()) {
+            walk.scan_dir(&current_dir)?;
+        }
+    }
+    Ok(walk.metas)
 }
 
 // ---------------------------------------------------------------------------

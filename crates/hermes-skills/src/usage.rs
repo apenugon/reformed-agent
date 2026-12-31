@@ -3,7 +3,7 @@
 
 //! Skill usage sidecar and curator provenance filters.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -11,11 +11,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::skill::SkillError;
-use crate::store::{read_regular_file_bounded_no_follow, MAX_SKILL_META_BYTES};
+use crate::store::{
+    read_frontmatter_skill_name_no_follow, read_regular_file_bounded_no_follow, split_work_chunks,
+    MAX_SKILL_META_BYTES,
+};
 
+#[cfg(test)]
+mod perf_tests;
 #[cfg(test)]
 mod security_tests;
 
@@ -299,26 +303,7 @@ pub fn forget(skills_dir: &Path, skill_name: &str) -> Result<(), SkillError> {
 }
 
 pub(crate) fn read_skill_name_from_file(path: &Path, fallback: &str) -> String {
-    let Ok(raw) = read_regular_file_bounded_no_follow(path, MAX_SKILL_META_BYTES) else {
-        return fallback.to_string();
-    };
-    let trimmed = raw.trim_start();
-    if !trimmed.starts_with("---") {
-        return fallback.to_string();
-    }
-    let after_first = &trimmed[3..];
-    let Some(end_idx) = after_first.find("\n---") else {
-        return fallback.to_string();
-    };
-    let yaml = &after_first[..end_idx];
-    let parsed = serde_yaml::from_str::<Value>(yaml).ok();
-    parsed
-        .as_ref()
-        .and_then(|v| v.get("name"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(ToString::to_string)
+    read_frontmatter_skill_name_no_follow(path, MAX_SKILL_META_BYTES)
         .unwrap_or_else(|| fallback.to_string())
 }
 
@@ -376,52 +361,150 @@ struct HubInstalledEntry {
     name: String,
     #[serde(default)]
     install_path: String,
-    #[serde(flatten)]
-    _rest: BTreeMap<String, Value>,
+}
+
+fn is_fast_safe_segment(seg: &str) -> bool {
+    seg.len() >= 4
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && !matches!(
+            seg.as_bytes()[..3],
+            [b'c' | b'C', b'o' | b'O', b'm' | b'M'] | [b'l' | b'L', b'p' | b'P', b't' | b'T']
+        )
+}
+
+fn resolve_hub_skill_dir(
+    skills_dir: &Path,
+    canonical_root: &Path,
+    install_path: &str,
+    checked_dirs: &mut HashSet<PathBuf>,
+) -> Option<PathBuf> {
+    let mut path = canonical_root.to_path_buf();
+    for part in Path::new(install_path).components() {
+        let std::path::Component::Normal(seg) = part else {
+            return hub_skill_dir(skills_dir, install_path);
+        };
+        if !seg.to_str().is_some_and(is_fast_safe_segment) {
+            return hub_skill_dir(skills_dir, install_path);
+        }
+        path.push(seg);
+        if !checked_dirs.contains(&path) {
+            let ok_dir = fs::symlink_metadata(&path)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir());
+            if !ok_dir {
+                return hub_skill_dir(skills_dir, install_path);
+            }
+            checked_dirs.insert(path.clone());
+        }
+    }
+    Some(path)
+}
+
+fn collect_hub_declared_names(skill_dirs: Vec<PathBuf>, names: &mut BTreeSet<String>) {
+    if skill_dirs.len() < 8 {
+        for dir in skill_dirs {
+            if let Some(declared) =
+                read_frontmatter_skill_name_no_follow(&dir.join("SKILL.md"), MAX_SKILL_META_BYTES)
+            {
+                names.insert(declared);
+            }
+        }
+        return;
+    }
+    let chunks = split_work_chunks(skill_dirs, 8);
+    let found: Vec<String> = thread::scope(|scope| {
+        let handles: Vec<_> = chunks
+            .into_iter()
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .into_iter()
+                        .filter_map(|dir| {
+                            read_frontmatter_skill_name_no_follow(
+                                &dir.join("SKILL.md"),
+                                MAX_SKILL_META_BYTES,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    names.extend(found);
+}
+
+struct HubScanState<'a> {
+    skills_dir: &'a Path,
+    canonical_root: PathBuf,
+    checked_dirs: HashSet<PathBuf>,
+    skill_dirs: Vec<PathBuf>,
+    names: BTreeSet<String>,
+}
+
+impl HubScanState<'_> {
+    fn record_entry(&mut self, key: Option<String>, entry: HubInstalledEntry) {
+        if let Some(key) = key.filter(|v| !v.trim().is_empty()) {
+            self.names.insert(key);
+        }
+        if !entry.name.trim().is_empty() {
+            self.names.insert(entry.name.trim().to_string());
+        }
+        let install_path = entry.install_path.trim();
+        if install_path.is_empty() {
+            return;
+        }
+        let Some(skill_dir) = resolve_hub_skill_dir(
+            self.skills_dir,
+            &self.canonical_root,
+            install_path,
+            &mut self.checked_dirs,
+        ) else {
+            return;
+        };
+        if let Some(alias) = Path::new(install_path).file_name().and_then(|v| v.to_str()) {
+            self.names.insert(alias.to_string());
+        }
+        if let Some(base) = skill_dir.file_name().and_then(|v| v.to_str()) {
+            self.names.insert(base.to_string());
+        }
+        self.skill_dirs.push(skill_dir);
+    }
 }
 
 fn hub_installed_names(skills_dir: &Path) -> Option<BTreeSet<String>> {
-    let mut names = BTreeSet::new();
     if missing(skills_dir) {
-        return Some(names);
+        return Some(BTreeSet::new());
     }
     let raw = read_manifest(&hermes_config::join_confined(skills_dir, ".hub/lock.json")?)?;
     let Ok(lock) = serde_json::from_str::<HubLock>(&raw) else {
-        return Some(names);
+        return Some(BTreeSet::new());
     };
-    let entries: Vec<(Option<String>, HubInstalledEntry)> = match lock.installed {
+    let mut state = HubScanState {
+        skills_dir,
+        canonical_root: fs::canonicalize(skills_dir).ok()?,
+        checked_dirs: HashSet::new(),
+        skill_dirs: Vec::new(),
+        names: BTreeSet::new(),
+    };
+    match lock.installed {
         HubInstalledCollection::Vec(entries) => {
-            entries.into_iter().map(|entry| (None, entry)).collect()
-        }
-        HubInstalledCollection::Map(entries) => entries
-            .into_iter()
-            .map(|(name, entry)| (Some(name), entry))
-            .collect(),
-    };
-    for (key, entry) in entries {
-        if let Some(key) = key.filter(|v| !v.trim().is_empty()) {
-            names.insert(key);
-        }
-        if !entry.name.trim().is_empty() {
-            names.insert(entry.name.trim().to_string());
-        }
-        if !entry.install_path.trim().is_empty() {
-            let install_path = entry.install_path.trim();
-            let Some(skill_dir) = hub_skill_dir(skills_dir, install_path) else {
-                continue;
-            };
-            if let Some(alias) = Path::new(install_path).file_name().and_then(|v| v.to_str()) {
-                names.insert(alias.to_string());
+            for entry in entries {
+                state.record_entry(None, entry);
             }
-            if let Some(base) = skill_dir.file_name().and_then(|v| v.to_str()) {
-                names.insert(base.to_string());
-            }
-            if skill_dir.join("SKILL.md").exists() {
-                names.insert(read_skill_name_from_dir(&skill_dir));
+        }
+        HubInstalledCollection::Map(entries) => {
+            for (key, entry) in entries {
+                state.record_entry(Some(key), entry);
             }
         }
     }
-    Some(names)
+    collect_hub_declared_names(state.skill_dirs, &mut state.names);
+    Some(state.names)
 }
 
 fn hub_skill_dir(skills_dir: &Path, install_path: &str) -> Option<PathBuf> {
@@ -456,6 +539,21 @@ pub fn is_agent_created(skills_dir: &Path, skill_name: &str) -> bool {
     !skill_name.trim().is_empty() && !is_protected_skill(skills_dir, skill_name)
 }
 
+fn load_protected_names(skills_dir: &Path) -> Option<BTreeSet<String>> {
+    let mut names = bundled_skill_names(skills_dir)?;
+    names.extend(hub_installed_names(skills_dir)?);
+    Some(names)
+}
+
+fn is_unprotected_agent_skill(
+    protected: &BTreeSet<String>,
+    name: &str,
+    rec: &SkillUsageRecord,
+) -> bool {
+    let trimmed = name.trim();
+    rec.agent_created && !trimmed.is_empty() && !protected.contains(trimmed)
+}
+
 fn find_skill_dir(skills_dir: &Path, skill_name: &str) -> Option<PathBuf> {
     let mut stack = vec![skills_dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -474,8 +572,7 @@ fn find_skill_dir(skills_dir: &Path, skill_name: &str) -> Option<PathBuf> {
                 continue;
             }
             if path.join("SKILL.md").exists() {
-                let declared = read_skill_name_from_dir(&path);
-                if name == skill_name || declared == skill_name {
+                if name == skill_name || read_skill_name_from_dir(&path) == skill_name {
                     return Some(path);
                 }
             } else {
@@ -488,46 +585,49 @@ fn find_skill_dir(skills_dir: &Path, skill_name: &str) -> Option<PathBuf> {
 
 pub fn list_agent_created_skill_names(skills_dir: &Path) -> Vec<String> {
     let usage = load_usage(skills_dir);
-    let mut names: Vec<String> = usage
-        .iter()
+    if !usage.values().any(|rec| rec.agent_created) {
+        return Vec::new();
+    }
+    let Some(protected) = load_protected_names(skills_dir) else {
+        return Vec::new();
+    };
+    usage
+        .into_iter()
         .filter_map(|(name, rec)| {
-            if rec.agent_created && is_agent_created(skills_dir, name) {
-                Some(name.clone())
-            } else {
-                None
-            }
+            is_unprotected_agent_skill(&protected, &name, &rec).then_some(name)
         })
-        .collect();
-    names.sort();
-    names
+        .collect()
 }
 
 pub fn agent_created_report(skills_dir: &Path) -> Vec<SkillUsageReportRow> {
     let usage = load_usage(skills_dir);
-    let mut rows = Vec::new();
-    for name in list_agent_created_skill_names(skills_dir) {
-        let rec = usage.get(&name).cloned().unwrap_or_default();
-        let last_activity_at = [
-            rec.last_used_at.clone(),
-            rec.last_viewed_at.clone(),
-            rec.last_patched_at.clone(),
-        ]
-        .into_iter()
-        .flatten()
-        .max();
-        rows.push(SkillUsageReportRow {
-            name,
-            use_count: rec.use_count,
-            view_count: rec.view_count,
-            patch_count: rec.patch_count,
-            activity_count: rec.use_count + rec.view_count + rec.patch_count,
-            state: rec.state,
-            pinned: rec.pinned,
-            archived_at: rec.archived_at,
-            last_activity_at,
-        });
+    if !usage.values().any(|rec| rec.agent_created) {
+        return Vec::new();
     }
-    rows
+    let Some(protected) = load_protected_names(skills_dir) else {
+        return Vec::new();
+    };
+    usage
+        .into_iter()
+        .filter(|(name, rec)| is_unprotected_agent_skill(&protected, name, rec))
+        .map(|(name, rec)| {
+            let last_activity_at = [rec.last_used_at, rec.last_viewed_at, rec.last_patched_at]
+                .into_iter()
+                .flatten()
+                .max();
+            SkillUsageReportRow {
+                name,
+                use_count: rec.use_count,
+                view_count: rec.view_count,
+                patch_count: rec.patch_count,
+                activity_count: rec.use_count + rec.view_count + rec.patch_count,
+                state: rec.state,
+                pinned: rec.pinned,
+                archived_at: rec.archived_at,
+                last_activity_at,
+            }
+        })
+        .collect()
 }
 
 pub fn archive_skill(skills_dir: &Path, skill_name: &str) -> Result<(bool, String), SkillError> {
@@ -572,11 +672,11 @@ fn find_archived_skill_dir(skills_dir: &Path, skill_name: &str) -> Option<PathBu
             }
             if path.join("SKILL.md").exists() {
                 let dir_name = path.file_name().and_then(|v| v.to_str()).unwrap_or("");
-                let declared = read_skill_name_from_dir(&path);
-                if declared == skill_name
-                    || dir_name == skill_name
-                    || dir_name.starts_with(&format!("{skill_name}-"))
-                {
+                let name_matches = dir_name == skill_name
+                    || dir_name
+                        .strip_prefix(skill_name)
+                        .is_some_and(|rest| rest.starts_with('-'));
+                if name_matches || read_skill_name_from_dir(&path) == skill_name {
                     return Some(path);
                 }
             } else {

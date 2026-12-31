@@ -8,12 +8,17 @@
 //! invoke skill-provided functionality directly from the REPL.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
 
 use hermes_core::Skill;
 use hermes_skills::{RevokedInstalls, SkillGuard};
+use serde_json::Value;
 
-use super::skill_utils::{discover_skills, match_platform, SkillInfo};
+use super::skill_utils::{parse_frontmatter, SkillInfo};
+
+#[cfg(test)]
+mod perf_tests;
 
 // ---------------------------------------------------------------------------
 // SkillCommand
@@ -205,19 +210,338 @@ fn selector_set(values: &[String]) -> HashSet<String> {
         .collect()
 }
 
-fn skill_allowed(
+const FRONTMATTER_CHUNK_BYTES: usize = 4096;
+
+enum PlatformRule {
+    Any,
+    Single(String),
+    List(Vec<String>),
+}
+
+impl PlatformRule {
+    fn from_value(value: Option<&Value>) -> Self {
+        match value {
+            Some(Value::String(s)) => Self::Single(s.clone()),
+            Some(Value::Array(arr)) => Self::List(
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect(),
+            ),
+            _ => Self::Any,
+        }
+    }
+
+    fn matches(&self, lower_aliases: &[String]) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Single(p) => {
+                let p = p.to_lowercase();
+                p == "all" || p == "*" || lower_aliases.iter().any(|a| a == &p)
+            }
+            Self::List(items) => items.iter().any(|item| {
+                let item = item.to_lowercase();
+                lower_aliases.iter().any(|a| a == &item)
+            }),
+        }
+    }
+}
+
+struct SkillHeader {
+    name: String,
+    path: PathBuf,
+    description: String,
+    platform: PlatformRule,
+}
+
+fn should_skip_scan_dir(dirname: &str) -> bool {
+    dirname.starts_with('.')
+        || matches!(
+            dirname,
+            "node_modules" | "site-packages" | "__pycache__" | "venv" | ".venv" | "target"
+        )
+}
+
+fn is_plain_header_token(text: &str) -> bool {
+    let Some(&first) = text.as_bytes().first() else {
+        return false;
+    };
+    let reserved = matches!(text.len(), 1..=5)
+        && matches!(
+            text.to_ascii_lowercase().as_str(),
+            "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "y" | "n"
+        );
+    first.is_ascii_alphabetic()
+        && !reserved
+        && !text.ends_with(':')
+        && !text.contains(": ")
+        && text.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b' ' | b'-' | b'_' | b'.' | b'/' | b'(' | b')' | b':')
+        })
+}
+
+fn parse_simple_header_fields(yaml: &str) -> Option<(Option<&str>, Option<&str>, Option<&str>)> {
+    let mut keys: Vec<&str> = Vec::new();
+    let (mut name, mut desc, mut plat) = (None, None, None);
+    for line in yaml.lines() {
+        if line.bytes().all(|b| b == b' ') {
+            continue;
+        }
+        if line.starts_with([' ', '\t']) {
+            return None;
+        }
+        let (k, raw_v) = line.split_once(": ")?;
+        if !k
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || !is_plain_header_token(k)
+            || keys.contains(&k)
+        {
+            return None;
+        }
+        let v = raw_v.trim_matches(' ');
+        if !is_plain_header_token(v) {
+            return None;
+        }
+        keys.push(k);
+        match k {
+            "name" => name = Some(v),
+            "description" => desc = Some(v),
+            "platform" => plat = Some(v),
+            _ => {}
+        }
+    }
+    Some((name, desc, plat))
+}
+
+fn read_header_prefix(
+    mut file: std::fs::File,
+    buf: &mut Vec<u8>,
+) -> Option<Option<(usize, usize)>> {
+    buf.clear();
+    let mut chunk = [0u8; FRONTMATTER_CHUNK_BYTES];
+    let first_n = file.read(&mut chunk).ok()?;
+    buf.extend_from_slice(&chunk[..first_n]);
+    let ws = buf
+        .iter()
+        .take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .count();
+    if let Some(after) = buf[ws..].strip_prefix(b"---") {
+        if let Some(rel) = after.windows(4).position(|w| w == b"\n---") {
+            let end = ws + 3 + rel;
+            std::str::from_utf8(&buf[ws + 3..end]).ok()?;
+            return Some(Some((ws, end)));
+        }
+    } else if buf
+        .get(ws)
+        .is_some_and(|&b| b < 0x80 && (b != b'-' || buf.len() - ws >= 3))
+    {
+        return Some(None);
+    }
+    file.read_to_end(buf).ok()?;
+    let text = std::str::from_utf8(buf).ok()?;
+    let lead = text.len() - text.trim_start().len();
+    let Some(after) = text[lead..].strip_prefix("---") else {
+        return Some(None);
+    };
+    let Some(rel) = after.find("\n---") else {
+        return Some(None);
+    };
+    Some(Some((lead, lead + 3 + rel)))
+}
+
+fn parse_skill_header(
+    file: std::fs::File,
+    path: PathBuf,
+    buf: &mut Vec<u8>,
+) -> Option<SkillHeader> {
+    let dirname = path
+        .file_name()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let Some((open_pos, yaml_end)) = read_header_prefix(file, buf)? else {
+        return Some(SkillHeader {
+            name: dirname,
+            path,
+            description: String::new(),
+            platform: PlatformRule::Any,
+        });
+    };
+    let yaml = std::str::from_utf8(&buf[open_pos + 3..yaml_end]).ok()?;
+    if let Some((name, desc, plat)) = parse_simple_header_fields(yaml) {
+        return Some(SkillHeader {
+            name: name
+                .filter(|v| !v.trim().is_empty())
+                .map_or(dirname, str::to_string),
+            path,
+            description: desc.unwrap_or_default().to_string(),
+            platform: plat.map_or(PlatformRule::Any, |p| PlatformRule::Single(p.to_string())),
+        });
+    }
+    let (fm, _) = parse_frontmatter(std::str::from_utf8(&buf[..yaml_end + 4]).ok()?);
+    let str_field = |k: &str| fm.get(k).and_then(Value::as_str);
+    Some(SkillHeader {
+        name: str_field("name")
+            .filter(|v| !v.trim().is_empty())
+            .map_or(dirname, str::to_string),
+        path,
+        description: str_field("description").unwrap_or_default().to_string(),
+        platform: PlatformRule::from_value(fm.get("platform")),
+    })
+}
+
+fn collect_child_dirs(current: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for entry in std::fs::read_dir(current).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let is_dir = entry
+            .file_type()
+            .map(|ft| ft.is_dir() || (ft.is_symlink() && path.is_dir()))
+            .unwrap_or(false);
+        if is_dir {
+            dirs.push(path);
+        }
+    }
+    dirs
+}
+
+fn inspect_candidate_dir(
+    current: PathBuf,
+    buf: &mut Vec<u8>,
+) -> (Option<SkillHeader>, Option<PathBuf>) {
+    let skill_md = current.join("SKILL.md");
+    match std::fs::File::open(&skill_md) {
+        Ok(file) => (parse_skill_header(file, current, buf), None),
+        Err(err) if err.kind() != ErrorKind::NotFound && skill_md.exists() => (None, None),
+        Err(_) => (None, Some(current)),
+    }
+}
+
+fn partition_work<T>(mut items: Vec<T>, cap: usize) -> Vec<Vec<T>> {
+    let n = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .clamp(1, cap)
+        .min(items.len());
+    let step = items.len().div_ceil(n);
+    let mut groups = Vec::with_capacity(n);
+    while !items.is_empty() {
+        let take = step.min(items.len());
+        groups.push(items.drain(..take).collect());
+    }
+    groups
+}
+
+fn scan_dir_group(group: Vec<PathBuf>) -> (Vec<SkillHeader>, Vec<PathBuf>) {
+    let mut buf = Vec::with_capacity(FRONTMATTER_CHUNK_BYTES);
+    let (mut headers, mut subdirs) = (Vec::new(), Vec::new());
+    for path in group {
+        let (header, next_dir) = inspect_candidate_dir(path, &mut buf);
+        if let Some(h) = header {
+            headers.push(h);
+        }
+        if let Some(d) = next_dir {
+            subdirs.push(d);
+        }
+    }
+    (headers, subdirs)
+}
+
+fn scan_dirs_parallel(dirs: Vec<PathBuf>) -> (Vec<SkillHeader>, Vec<PathBuf>) {
+    let groups = partition_work(dirs, 12);
+    let parts: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = groups
+            .into_iter()
+            .map(|group| scope.spawn(move || scan_dir_group(group)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    let (mut headers, mut subdirs) = (Vec::new(), Vec::new());
+    for (hs, ds) in parts {
+        headers.extend(hs);
+        subdirs.extend(ds);
+    }
+    (headers, subdirs)
+}
+
+fn filtered_child_dirs(current: &Path) -> Vec<PathBuf> {
+    collect_child_dirs(current)
+        .into_iter()
+        .filter(|child| {
+            let name = child
+                .file_name()
+                .and_then(|v| v.to_str())
+                .unwrap_or_default();
+            !should_skip_scan_dir(name)
+        })
+        .collect()
+}
+
+fn visit_skill_headers<F>(roots: &[PathBuf], mut on_header: F)
+where
+    F: FnMut(SkillHeader),
+{
+    let mut buf = Vec::with_capacity(FRONTMATTER_CHUNK_BYTES);
+    for dir in roots {
+        if !dir.is_dir() {
+            continue;
+        }
+        let (root_header, root_next) = inspect_candidate_dir(dir.clone(), &mut buf);
+        if let Some(h) = root_header {
+            on_header(h);
+            continue;
+        }
+        let mut stack: Vec<PathBuf> = root_next.into_iter().collect();
+        while let Some(current) = stack.pop() {
+            let children = filtered_child_dirs(&current);
+            let (headers, subdirs) = if children.len() < 8 {
+                let (mut hs, mut ds) = (Vec::new(), Vec::new());
+                for child in children {
+                    let (h, d) = inspect_candidate_dir(child, &mut buf);
+                    hs.extend(h);
+                    ds.extend(d);
+                }
+                (hs, ds)
+            } else {
+                scan_dirs_parallel(children)
+            };
+            headers.into_iter().for_each(&mut on_header);
+            stack.extend(subdirs);
+        }
+    }
+}
+
+fn strip_frontmatter_in_place(mut content: String) -> String {
+    let lead = content.len() - content.trim_start().len();
+    let Some(after_first) = content[lead..].strip_prefix("---") else {
+        return content;
+    };
+    let Some(end_idx) = after_first.find("\n---") else {
+        return content;
+    };
+    let mut body_start = lead + 3 + end_idx + 4;
+    while content.as_bytes().get(body_start) == Some(&b'\n') {
+        body_start += 1;
+    }
+    content.drain(..body_start);
+    content
+}
+
+fn skill_allowed_sets(
     skill_name: &str,
     command_slug: &str,
-    enabled: &[String],
-    disabled: &[String],
+    enabled: &HashSet<String>,
+    disabled: &HashSet<String>,
 ) -> bool {
     let name_key = normalize_selector(skill_name);
     let cmd_key = normalize_selector(command_slug);
-    let disabled = selector_set(disabled);
     if disabled.contains(&name_key) || disabled.contains(&cmd_key) {
         return false;
     }
-    let enabled = selector_set(enabled);
     enabled.is_empty() || enabled.contains(&name_key) || enabled.contains(&cmd_key)
 }
 
@@ -235,45 +559,136 @@ fn platform_aliases(platform: Option<&str>) -> Vec<String> {
     }
 }
 
-fn skill_matches_platform(skill: &SkillInfo, platform: Option<&str>) -> bool {
+fn lower_platform_aliases(platform: Option<&str>) -> Vec<String> {
     platform_aliases(platform)
-        .iter()
-        .any(|alias| match_platform(skill, alias))
+        .into_iter()
+        .map(|alias| alias.to_lowercase())
+        .collect()
 }
 
-fn security_gate_skill_content(name: &str, body: &str) -> Result<(), String> {
-    let probe = Skill {
-        name: name.to_string(),
-        content: body.to_string(),
-        category: Some("external".to_string()),
-        description: None,
-    };
-    SkillGuard::for_loaded_skills()
-        .scan_security_only(&probe)
-        .map_err(|err| err.to_string())
-}
-
-fn skill_description(skill: &SkillInfo) -> String {
-    skill
-        .frontmatter
-        .get("description")
-        .and_then(|value| value.as_str())
-        .unwrap_or_default()
-        .to_string()
-}
-
-fn skill_command_entry(
-    skill: &SkillInfo,
+fn header_command_entry(
+    header: SkillHeader,
     slug: &str,
     blocked_reason: Option<String>,
 ) -> SkillSlashCommandEntry {
     SkillSlashCommandEntry {
         command: format!("/{slug}"),
-        skill_name: skill.name.clone(),
-        description: skill_description(skill),
-        skill_md_path: skill.path.join("SKILL.md"),
+        skill_name: header.name,
+        description: header.description,
+        skill_md_path: header.path.join("SKILL.md"),
         blocked_reason,
     }
+}
+
+fn gate_one_candidate(
+    header: SkillHeader,
+    slug: String,
+    guard: &SkillGuard,
+) -> Option<(bool, SkillSlashCommandEntry)> {
+    let skill_md_path = header.path.join("SKILL.md");
+    let content = std::fs::read_to_string(&skill_md_path).ok()?;
+    let body = strip_frontmatter_in_place(content);
+    let probe = Skill {
+        name: header.name,
+        content: body,
+        category: Some("external".to_string()),
+        description: None,
+    };
+    let blocked_reason = guard
+        .scan_security_only(&probe)
+        .err()
+        .map(|e| e.to_string());
+    let is_available = blocked_reason.is_none();
+    let entry = SkillSlashCommandEntry {
+        command: format!("/{slug}"),
+        skill_name: probe.name,
+        description: header.description,
+        skill_md_path,
+        blocked_reason,
+    };
+    Some((is_available, entry))
+}
+
+fn gate_candidates_parallel(
+    candidates: Vec<(SkillHeader, String)>,
+    guard: &SkillGuard,
+) -> Vec<(bool, SkillSlashCommandEntry)> {
+    let groups = partition_work(candidates, 16);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = groups
+            .into_iter()
+            .map(|group| {
+                scope.spawn(move || {
+                    group
+                        .into_iter()
+                        .filter_map(|(h, s)| gate_one_candidate(h, s, guard))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    })
+}
+
+fn gate_candidates(
+    candidates: Vec<(SkillHeader, String)>,
+    guard: &SkillGuard,
+    available: &mut Vec<SkillSlashCommandEntry>,
+    blocked: &mut Vec<SkillSlashCommandEntry>,
+) {
+    let outcomes = if candidates.len() < 4 {
+        candidates
+            .into_iter()
+            .filter_map(|(header, slug)| gate_one_candidate(header, slug, guard))
+            .collect()
+    } else {
+        gate_candidates_parallel(candidates, guard)
+    };
+    for (is_available, entry) in outcomes {
+        if is_available {
+            available.push(entry);
+        } else {
+            blocked.push(entry);
+        }
+    }
+}
+
+fn collect_snapshot_candidates(
+    headers: Vec<SkillHeader>,
+    config: &SkillCommandResolverConfig,
+    revoked: &RevokedInstalls,
+    blocked: &mut Vec<SkillSlashCommandEntry>,
+) -> (Vec<(SkillHeader, String)>, usize) {
+    let aliases = lower_platform_aliases(config.platform.as_deref());
+    let enabled = selector_set(&config.enabled);
+    let disabled = selector_set(&config.disabled);
+    let mut seen_slugs = HashSet::new();
+    let mut to_scan = Vec::new();
+    let mut skipped = 0usize;
+    for header in headers {
+        if !header.platform.matches(&aliases) {
+            skipped = skipped.saturating_add(1);
+            continue;
+        }
+        let slug = slugify_skill_command_name(&header.name);
+        if let Some(refusal) = revoked.refusal(&header.path) {
+            blocked.push(header_command_entry(header, &slug, Some(refusal.into())));
+            continue;
+        }
+        // Invocation stops at the first matching slug even when that skill is disabled.
+        if slug.is_empty()
+            || !seen_slugs.insert(slug.clone())
+            || !skill_allowed_sets(&header.name, &slug, &enabled, &disabled)
+        {
+            skipped = skipped.saturating_add(1);
+            continue;
+        }
+        to_scan.push((header, slug));
+    }
+    (to_scan, skipped)
 }
 
 /// Scan installed skills and report the slash commands currently visible.
@@ -287,34 +702,15 @@ pub fn installed_skill_slash_command_snapshot(
 ) -> SkillSlashCommandSnapshot {
     let mut available = Vec::new();
     let mut blocked = Vec::new();
-    let mut skipped = 0usize;
-    let mut seen_slugs = HashSet::new();
     let revoked = RevokedInstalls::read(&config.roots);
+    let guard = SkillGuard::for_loaded_skills();
 
-    for skill in discover_skills(&config.roots) {
-        if !skill_matches_platform(&skill, config.platform.as_deref()) {
-            skipped = skipped.saturating_add(1);
-            continue;
-        }
-        let slug = slugify_skill_command_name(&skill.name);
-        if let Some(refusal) = revoked.refusal(&skill.path) {
-            blocked.push(skill_command_entry(&skill, &slug, Some(refusal.into())));
-            continue;
-        }
-        // Invocation stops at the first matching slug even when that skill is disabled.
-        if slug.is_empty()
-            || !seen_slugs.insert(slug.clone())
-            || !skill_allowed(&skill.name, &slug, &config.enabled, &config.disabled)
-        {
-            skipped = skipped.saturating_add(1);
-            continue;
-        }
-        match security_gate_skill_content(&skill.name, &skill.body) {
-            Ok(()) => available.push(skill_command_entry(&skill, &slug, None)),
-            Err(err) => blocked.push(skill_command_entry(&skill, &slug, Some(err))),
-        }
-    }
+    let mut headers = Vec::new();
+    visit_skill_headers(&config.roots, |header| headers.push(header));
+    headers.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
 
+    let (to_scan, skipped) = collect_snapshot_candidates(headers, config, &revoked, &mut blocked);
+    gate_candidates(to_scan, &guard, &mut available, &mut blocked);
     available.sort_by(|a, b| a.command.cmp(&b.command));
     blocked.sort_by(|a, b| a.command.cmp(&b.command));
 
@@ -416,6 +812,51 @@ pub fn build_skill_slash_invocation_message(
 /// Built-in and quick-command handlers should run before this resolver. The
 /// resolver only returns `Some` when the command slug matches a discovered
 /// installed skill.
+fn invoke_matching_header(
+    header: SkillHeader,
+    requested: &str,
+    args: &str,
+    content: String,
+    guard: &SkillGuard,
+) -> Result<SkillSlashInvocation, String> {
+    let skill_md_path = header.path.join("SKILL.md");
+    let probe = Skill {
+        name: header.name,
+        content: strip_frontmatter_in_place(content),
+        category: Some("external".to_string()),
+        description: None,
+    };
+    guard
+        .scan_security_only(&probe)
+        .map_err(|e| e.to_string())?;
+    let message = build_skill_slash_invocation_message(&probe.name, &probe.content, args);
+    Ok(SkillSlashInvocation {
+        command: format!("/{requested}"),
+        skill_name: probe.name,
+        description: header.description,
+        skill_md_path,
+        message,
+    })
+}
+
+fn collect_matching_headers(
+    roots: &[PathBuf],
+    requested: &str,
+    platform: Option<&str>,
+) -> Vec<SkillHeader> {
+    let aliases = lower_platform_aliases(platform);
+    let mut matches = Vec::new();
+    visit_skill_headers(roots, |header| {
+        if header.platform.matches(&aliases)
+            && slugify_skill_command_name(&header.name) == requested
+        {
+            matches.push(header);
+        }
+    });
+    matches.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
+    matches
+}
+
 pub fn resolve_installed_skill_slash_command(
     command: &str,
     args: &str,
@@ -425,38 +866,30 @@ pub fn resolve_installed_skill_slash_command(
     if requested.is_empty() {
         return Ok(None);
     }
-
+    let matches = collect_matching_headers(&config.roots, &requested, config.platform.as_deref());
+    if matches.is_empty() {
+        return Ok(None);
+    }
     let revoked = RevokedInstalls::read(&config.roots);
+    let (enabled, disabled) = (
+        selector_set(&config.enabled),
+        selector_set(&config.disabled),
+    );
+    let guard = SkillGuard::for_loaded_skills();
     let mut refused = None;
-    let skills = discover_skills(&config.roots);
-    for skill in skills {
-        if !skill_matches_platform(&skill, config.platform.as_deref()) {
+    for header in matches {
+        let Ok(content) = std::fs::read_to_string(header.path.join("SKILL.md")) else {
             continue;
-        }
-        let slug = slugify_skill_command_name(&skill.name);
-        if slug.is_empty() || slug != requested {
-            continue;
-        }
-        if let Some(refusal) = revoked.refusal(&skill.path) {
+        };
+        if let Some(refusal) = revoked.refusal(&header.path) {
             refused.get_or_insert_with(|| refusal.to_string());
             continue;
         }
-        if !skill_allowed(&skill.name, &slug, &config.enabled, &config.disabled) {
+        if !skill_allowed_sets(&header.name, &requested, &enabled, &disabled) {
             return Ok(None);
         }
-        security_gate_skill_content(&skill.name, &skill.body)?;
-        let skill_md_path = skill.path.join("SKILL.md");
-        let description = skill_description(&skill);
-        let message = build_skill_slash_invocation_message(&skill.name, &skill.body, args);
-        return Ok(Some(SkillSlashInvocation {
-            command: format!("/{slug}"),
-            skill_name: skill.name,
-            description,
-            skill_md_path,
-            message,
-        }));
+        return invoke_matching_header(header, &requested, args, content, &guard).map(Some);
     }
-
     refused.map_or(Ok(None), Err)
 }
 
