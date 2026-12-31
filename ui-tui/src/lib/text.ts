@@ -99,10 +99,46 @@ export const thinkingPreview = (reasoning: string, mode: ThinkingMode, max: numb
   return !raw || mode === 'collapsed' ? '' : mode === 'full' ? raw : compactPreview(raw.replace(WS_RE, ' '), max)
 }
 
+const LIVE_TAIL_LABEL_PREFIX = 'showing live tail'
+const LIVE_OMIT_BANNER_PREFIX = `[${LIVE_TAIL_LABEL_PREFIX}; omitted `
+
+export const splitBoundedLiveBanner = (text: string): { banner: null | string; body: string } => {
+  if (!text.startsWith(LIVE_OMIT_BANNER_PREFIX)) {
+    return { banner: null, body: text }
+  }
+
+  const nl = text.indexOf('\n')
+
+  if (nl <= LIVE_OMIT_BANNER_PREFIX.length || text.indexOf(']', LIVE_OMIT_BANNER_PREFIX.length) !== nl - 1) {
+    return { banner: null, body: text }
+  }
+
+  return { banner: text.slice(0, nl), body: text.slice(nl + 1) }
+}
+
+const exceedsLineBudget = (text: string, maxLines: number) => {
+  if (maxLines <= 0) {
+    return true
+  }
+
+  let count = 1
+  let idx = -1
+
+  while ((idx = text.indexOf('\n', idx + 1)) >= 0) {
+    count++
+
+    if (count > maxLines) {
+      return true
+    }
+  }
+
+  return false
+}
+
 export const boundedLiveRenderText = (
   text: string,
   { maxChars = LIVE_RENDER_MAX_CHARS, maxLines = LIVE_RENDER_MAX_LINES } = {}
-) => boundedRenderText(text, 'showing live tail', { maxChars, maxLines })
+) => boundedRenderText(text, LIVE_TAIL_LABEL_PREFIX, { maxChars, maxLines })
 
 export const boundedHistoryRenderText = (
   text: string,
@@ -114,7 +150,7 @@ const boundedRenderText = (
   labelPrefix: string,
   { maxChars, maxLines }: { maxChars: number; maxLines: number }
 ) => {
-  if (text.length <= maxChars && text.split('\n', maxLines + 1).length <= maxLines) {
+  if (text.length <= maxChars && !exceedsLineBudget(text, maxLines)) {
     return text
   }
 

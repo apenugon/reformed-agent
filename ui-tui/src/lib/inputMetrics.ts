@@ -110,6 +110,89 @@ function widthBetween(value: string, start: number, end: number) {
   return width
 }
 
+function isPlainAsciiInput(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i)
+
+    if ((c < 0x20 || c > 0x7e) && c !== 0x0a) {
+      return false
+    }
+  }
+
+  return true
+}
+
+function wrapAsciiSourceLine(
+  value: string,
+  sourceStart: number,
+  srcEnd: number,
+  width: number,
+  lines: VisualLine[]
+): void {
+  if (srcEnd === sourceStart) {
+    lines.push({ end: sourceStart, start: sourceStart })
+
+    return
+  }
+
+  let lineStart = sourceStart
+  let column = 0
+  let breakPos = -1
+  let i = sourceStart
+
+  while (i < srcEnd) {
+    if (column + 1 > width && i > lineStart) {
+      const cut = breakPos > lineStart ? breakPos : i
+      lines.push({ end: cut, start: lineStart })
+      lineStart = cut
+      column = 0
+      breakPos = -1
+      i = cut
+
+      continue
+    }
+
+    column += 1
+
+    if (value.charCodeAt(i) === 32) {
+      breakPos = i + 1
+    }
+
+    i += 1
+
+    if (column >= width && i < srcEnd && breakPos > lineStart && value.charCodeAt(i) !== 32) {
+      lines.push({ end: breakPos, start: lineStart })
+      lineStart = breakPos
+      column = 0
+      breakPos = -1
+      i = lineStart
+    }
+  }
+
+  lines.push({ end: srcEnd, start: lineStart })
+}
+
+function visualLinesAscii(value: string, cols: number): VisualLine[] {
+  const width = Math.max(1, cols)
+  const lines: VisualLine[] = []
+  let sourceLineStart = 0
+  const n = value.length
+
+  while (sourceLineStart <= n) {
+    const nl = value.indexOf('\n', sourceLineStart)
+    const srcEnd = nl === -1 ? n : nl
+    wrapAsciiSourceLine(value, sourceLineStart, srcEnd, width, lines)
+
+    if (nl === -1) {
+      break
+    }
+
+    sourceLineStart = nl + 1
+  }
+
+  return lines
+}
+
 /**
  * Mirrors the word-wrap behavior used by the composer TextInput.
  * Returns the zero-based visual line and column of the cursor cell.
@@ -117,7 +200,8 @@ function widthBetween(value: string, start: number, end: number) {
 export function cursorLayout(value: string, cursor: number, cols: number) {
   const pos = Math.max(0, Math.min(cursor, value.length))
   const w = Math.max(1, cols)
-  const lines = visualLines(value, w)
+  const ascii = isPlainAsciiInput(value)
+  const lines = ascii ? visualLinesAscii(value, w) : visualLines(value, w)
   let lineIndex = 0
 
   for (let i = 0; i < lines.length; i += 1) {
@@ -129,7 +213,7 @@ export function cursorLayout(value: string, cursor: number, cols: number) {
   }
 
   const line = lines[lineIndex]!
-  let column = widthBetween(value, line.start, Math.min(pos, line.end))
+  let column = ascii ? Math.min(pos, line.end) - line.start : widthBetween(value, line.start, Math.min(pos, line.end))
 
   // trailing cursor-cell overflows to the next row at the wrap column
   if (column >= w) {
@@ -145,9 +229,17 @@ export function offsetFromPosition(value: string, row: number, col: number, cols
     return 0
   }
 
-  const lines = visualLines(value, cols)
+  const ascii = isPlainAsciiInput(value)
+  const lines = ascii ? visualLinesAscii(value, cols) : visualLines(value, cols)
   const target = lines[Math.max(0, Math.min(lines.length - 1, Math.floor(row)))]!
   const targetCol = Math.max(0, Math.floor(col))
+
+  if (ascii) {
+    const offset = target.start + targetCol
+
+    return offset <= target.end ? offset : target.end
+  }
+
   let column = 0
 
   for (const part of graphemes(value.slice(target.start, target.end))) {
