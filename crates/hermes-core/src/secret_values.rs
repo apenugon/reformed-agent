@@ -26,9 +26,13 @@
 //! redactor's key sets in `hermes-intelligence`.
 
 use std::borrow::Cow;
-use std::sync::{LazyLock, PoisonError, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, RwLock};
 
+use regex::{Regex, RegexBuilder};
 use serde_json::Value;
+
+use crate::sync::RwLockExt;
 
 /// Shorter values are never treated as secrets: masking or refusing a short
 /// common string would break ordinary text more often than it caught a leak.
@@ -41,6 +45,9 @@ const MIN_KEY_START_LEN: usize = 16;
 /// `required` or `disabled` under a credential-named key is a setting.
 const MIN_LETTERS_ONLY_CHARS: usize = 16;
 
+/// Default NFA/DFA compilation limit for the multi-pattern literal matcher.
+const DEFAULT_MATCHER_SIZE_LIMIT: usize = 10 * 1024 * 1024;
+
 /// Keys that local OpenAI-compatible servers document as throwaway values,
 /// compared without case. They appear in ordinary paths and commands.
 const PLACEHOLDER_VALUES: &[&str] = &[
@@ -50,6 +57,33 @@ const PLACEHOLDER_VALUES: &[&str] = &[
     "sk-no-key-required",
     "dummy-key",
 ];
+
+const NON_SECRET_LAST_WORDS: &[&[u8]] = &[
+    b"PATH",
+    b"FILE",
+    b"DIR",
+    b"ENV",
+    b"URL",
+    b"ID",
+    b"ENDPOINT",
+    b"TYPE",
+    b"SECONDS",
+    b"STDOUT",
+    b"AT",
+    b"IN",
+];
+
+const SECRET_LAST_WORDS: &[&[u8]] = &[b"PASS", b"AUTH", b"AUTHORIZATION", b"COOKIE"];
+
+const SECRET_ANY_WORDS: &[&[u8]] = &[
+    b"PASSWD",
+    b"PASSPHRASE",
+    b"CREDENTIAL",
+    b"CREDENTIALS",
+    b"PAT",
+];
+
+const SECRET_WORD_SUFFIXES: &[&[u8]] = &[b"KEY", b"TOKEN", b"SECRET", b"PASSWORD"];
 
 /// What masked text shows in place of a secret value.
 pub const MASK: &str = "***";
@@ -84,10 +118,149 @@ pub fn mask_secret(secret: &str) -> String {
     mask_secret_preview(secret, true, 20, "********")
 }
 
+struct RegisteredStore {
+    entries: Vec<(String, String)>,
+    version: u64,
+}
+
 /// Values registered from loaded configuration, with the label each is
 /// reported under.
-static REGISTERED: LazyLock<RwLock<Vec<(String, String)>>> =
-    LazyLock::new(|| RwLock::new(Vec::new()));
+static REGISTERED: LazyLock<RwLock<RegisteredStore>> = LazyLock::new(|| {
+    RwLock::new(RegisteredStore {
+        entries: Vec::new(),
+        version: 0,
+    })
+});
+
+static REGISTERED_VERSION: AtomicU64 = AtomicU64::new(0);
+
+enum SecretMatcher {
+    Empty,
+    Regex(Regex),
+    Fallback,
+}
+
+struct CompiledSecrets {
+    entries: Vec<(String, String)>,
+    matcher: SecretMatcher,
+    max_len: usize,
+    any_contains_star: bool,
+}
+
+struct SnapshotCache {
+    initialized: bool,
+    registered_version: u64,
+    #[cfg(windows)]
+    raw_env: Vec<u16>,
+    env_secrets: Vec<(String, String)>,
+    compiled: Arc<CompiledSecrets>,
+}
+
+static CACHE: LazyLock<RwLock<SnapshotCache>> = LazyLock::new(|| {
+    RwLock::new(SnapshotCache {
+        initialized: false,
+        registered_version: 0,
+        #[cfg(windows)]
+        raw_env: Vec::new(),
+        env_secrets: Vec::new(),
+        compiled: Arc::new(CompiledSecrets::empty()),
+    })
+});
+
+trait AsciiUnit: Copy {
+    fn to_ascii_alnum(self) -> Option<u8>;
+}
+
+impl AsciiUnit for u8 {
+    #[inline]
+    fn to_ascii_alnum(self) -> Option<u8> {
+        self.is_ascii_alphanumeric().then_some(self)
+    }
+}
+
+#[cfg(any(windows, test))]
+impl AsciiUnit for u16 {
+    #[inline]
+    fn to_ascii_alnum(self) -> Option<u8> {
+        u8::try_from(self).ok().filter(u8::is_ascii_alphanumeric)
+    }
+}
+
+fn word_eq_ascii<T: AsciiUnit>(word: &[T], upper: &[u8]) -> bool {
+    word.len() == upper.len()
+        && word.iter().zip(upper.iter()).all(|(&unit, &expected)| {
+            unit.to_ascii_alnum()
+                .is_some_and(|byte| byte.to_ascii_uppercase() == expected)
+        })
+}
+
+fn word_ends_with_ascii<T: AsciiUnit>(word: &[T], upper_suffix: &[u8]) -> bool {
+    word.len() >= upper_suffix.len()
+        && word_eq_ascii(&word[word.len() - upper_suffix.len()..], upper_suffix)
+}
+
+fn is_identifier_name<T: AsciiUnit>(word_count: usize, first_four: [&[T]; 4]) -> bool {
+    let hermes_session = word_count == 3
+        && word_eq_ascii(first_four[0], b"HERMES")
+        && word_eq_ascii(first_four[1], b"SESSION")
+        && word_eq_ascii(first_four[2], b"KEY");
+    let git_config_index = word_count == 4
+        && word_eq_ascii(first_four[0], b"GIT")
+        && word_eq_ascii(first_four[1], b"CONFIG")
+        && word_eq_ascii(first_four[2], b"KEY")
+        && first_four[3]
+            .iter()
+            .all(|unit| unit.to_ascii_alnum().is_some_and(|b| b.is_ascii_digit()));
+    hermes_session || git_config_index
+}
+
+fn is_secret_word<T: AsciiUnit>(word: &[T]) -> bool {
+    SECRET_ANY_WORDS.iter().any(|w| word_eq_ascii(word, w))
+        || SECRET_WORD_SUFFIXES
+            .iter()
+            .any(|s| word_ends_with_ascii(word, s))
+}
+
+fn is_secret_name_units<T: AsciiUnit>(input: &[T]) -> bool {
+    let mut word_count = 0usize;
+    let mut first_four: [&[T]; 4] = [&[]; 4];
+    let mut last: &[T] = &[];
+    let mut any_secret_word = false;
+
+    let mut i = 0;
+    while i < input.len() {
+        while i < input.len() && input[i].to_ascii_alnum().is_none() {
+            i += 1;
+        }
+        let start = i;
+        while i < input.len() && input[i].to_ascii_alnum().is_some() {
+            i += 1;
+        }
+        if start == i {
+            break;
+        }
+        let word = &input[start..i];
+        if word_count < first_four.len() {
+            first_four[word_count] = word;
+        }
+        word_count += 1;
+        last = word;
+        if !any_secret_word && is_secret_word(word) {
+            any_secret_word = true;
+        }
+    }
+
+    if word_count == 0
+        || is_identifier_name(word_count, first_four)
+        || NON_SECRET_LAST_WORDS.iter().any(|w| word_eq_ascii(last, w))
+    {
+        return false;
+    }
+
+    any_secret_word
+        || SECRET_LAST_WORDS.iter().any(|w| word_eq_ascii(last, w))
+        || (word_count > 1 && word_eq_ascii(last, b"PWD"))
+}
 
 /// Whether a variable or field name names a credential. Words are split on
 /// anything but ASCII letters and digits; case is ignored. A name counts when
@@ -102,48 +275,7 @@ static REGISTERED: LazyLock<RwLock<Vec<(String, String)>>> =
 /// names that hold identifiers: Git's indexed `GIT_CONFIG_KEY_<n>` option
 /// names and `HERMES_SESSION_KEY`, the gateway session.
 pub fn is_secret_name(name: &str) -> bool {
-    let words: Vec<String> = name
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .map(str::to_ascii_uppercase)
-        .collect();
-    let Some(last) = words.last() else {
-        return false;
-    };
-    let joined = words.join("_");
-    let names_an_identifier = joined == "HERMES_SESSION_KEY"
-        || joined
-            .strip_prefix("GIT_CONFIG_KEY_")
-            .is_some_and(|index| index.bytes().all(|b| b.is_ascii_digit()));
-    if names_an_identifier
-        || matches!(
-            last.as_str(),
-            "PATH"
-                | "FILE"
-                | "DIR"
-                | "ENV"
-                | "URL"
-                | "ID"
-                | "ENDPOINT"
-                | "TYPE"
-                | "SECONDS"
-                | "STDOUT"
-                | "AT"
-                | "IN"
-        )
-    {
-        return false;
-    }
-    matches!(last.as_str(), "PASS" | "AUTH" | "AUTHORIZATION" | "COOKIE")
-        || (last == "PWD" && words.len() > 1)
-        || words.iter().any(|word| {
-            matches!(
-                word.as_str(),
-                "PASSWD" | "PASSPHRASE" | "CREDENTIAL" | "CREDENTIALS" | "PAT"
-            ) || ["KEY", "TOKEN", "SECRET", "PASSWORD"]
-                .iter()
-                .any(|suffix| word.ends_with(suffix))
-        })
+    is_secret_name_units(name.as_bytes())
 }
 
 /// Whether a value under a credential name is worth matching: long enough,
@@ -215,8 +347,13 @@ pub fn register_credential(label: &str, value: &str) {
 }
 
 fn register_value(label: &str, value: &str, credential_file: bool) {
-    let mut registered = REGISTERED.write().unwrap_or_else(PoisonError::into_inner);
-    add_value(&mut registered, label, value, credential_file);
+    let mut registered = REGISTERED.write_or_recover();
+    let before = registered.entries.len();
+    add_value(&mut registered.entries, label, value, credential_file);
+    if registered.entries.len() != before {
+        registered.version += 1;
+        REGISTERED_VERSION.store(registered.version, Ordering::Release);
+    }
 }
 
 /// Registers every string or number held under a credential-named key
@@ -256,56 +393,471 @@ fn register_json_values(prefix: &str, value: &Value, credential_file: bool) {
     }
 }
 
-/// The secrets known now, longest value first, so a value holding another is
-/// masked whole.
-fn known() -> Vec<(String, String)> {
-    let mut known = Vec::new();
-    for (name, value) in std::env::vars_os() {
-        if let (Ok(name), Ok(value)) = (name.into_string(), value.into_string()) {
-            if is_secret_name(&name) {
-                add_value(&mut known, &name, &value, false);
+#[cfg(windows)]
+mod win_env {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetEnvironmentStringsW() -> *mut u16;
+        fn FreeEnvironmentStringsW(block: *mut u16) -> i32;
+    }
+
+    /// Owned view over a Windows UTF-16 environment block.
+    pub(super) struct EnvBlock {
+        ptr: *mut u16,
+        len: usize,
+        owned: bool,
+    }
+
+    impl EnvBlock {
+        pub(super) fn read() -> Self {
+            // SAFETY: `GetEnvironmentStringsW` takes no arguments and returns either null
+            // or a caller-owned double-NUL-terminated UTF-16 block freed via
+            // `FreeEnvironmentStringsW` in `Drop`.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe {
+                let ptr = GetEnvironmentStringsW();
+                Self::from_raw(ptr, true)
+            }
+        }
+
+        /// Wraps a raw Windows environment block pointer.
+        ///
+        /// # Safety
+        /// `ptr` must be null or point to a readable double-NUL-terminated UTF-16
+        /// block valid for the lifetime of this guard. When `owned` is true and
+        /// `ptr` is non-null, `ptr` must have been returned by `GetEnvironmentStringsW`.
+        // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+        pub(super) unsafe fn from_raw(ptr: *mut u16, owned: bool) -> Self {
+            let len = if ptr.is_null() {
+                0
+            } else {
+                measure_block_len(ptr)
+            };
+            Self { ptr, len, owned }
+        }
+
+        pub(super) fn as_slice(&self) -> &[u16] {
+            if self.len == 0 {
+                &[]
+            } else {
+                // SAFETY: `self.ptr` is non-null and readable for `self.len` UTF-16
+                // code units until `Drop` frees it via `FreeEnvironmentStringsW`.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
             }
         }
     }
-    known.extend(
-        REGISTERED
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .cloned(),
-    );
-    known.sort_by(|(_, left), (_, right)| right.len().cmp(&left.len()).then(left.cmp(right)));
-    known.dedup_by(|(_, left), (_, right)| left == right);
-    known
+
+    impl Drop for EnvBlock {
+        fn drop(&mut self) {
+            if self.owned && !self.ptr.is_null() {
+                // SAFETY: `self.ptr` was allocated by `GetEnvironmentStringsW` and is freed once.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                let _ = unsafe { FreeEnvironmentStringsW(self.ptr) };
+            }
+        }
+    }
+
+    /// Measures the code-unit length up to the empty entry terminating a Windows
+    /// environment block.
+    ///
+    /// # Safety
+    /// `ptr` must be non-null and point to a readable UTF-16 sequence ending with
+    /// an empty NUL-terminated entry (`[0]` when empty, or `[..., 0, 0]`).
+    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+    unsafe fn measure_block_len(ptr: *const u16) -> usize {
+        let mut i = 0usize;
+        loop {
+            if *ptr.add(i) == 0 {
+                return i;
+            }
+            i += 1;
+            while *ptr.add(i) != 0 {
+                i += 1;
+            }
+            i += 1;
+        }
+    }
 }
 
-/// The label of a secret value that `text` contains, if any.
-pub fn find(text: &str) -> Option<String> {
-    find_with(&known(), text)
+#[cfg(any(windows, test))]
+fn parse_utf16_env_block(block: &[u16]) -> Vec<(String, String)> {
+    let mut env_secrets = Vec::new();
+    for entry in block.split(|&unit| unit == 0) {
+        if entry.is_empty() || entry[0] == u16::from(b'=') {
+            continue;
+        }
+        let Some(eq) = entry.iter().position(|&unit| unit == u16::from(b'=')) else {
+            continue;
+        };
+        let name_units = &entry[..eq];
+        if !is_secret_name_units(name_units) {
+            continue;
+        }
+        if let (Ok(name), Ok(value)) = (
+            String::from_utf16(name_units),
+            String::from_utf16(&entry[eq + 1..]),
+        ) {
+            add_value(&mut env_secrets, &name, &value, false);
+        }
+    }
+    env_secrets
 }
 
-fn find_with(known: &[(String, String)], text: &str) -> Option<String> {
-    known
+#[cfg(not(windows))]
+fn collect_env_secrets() -> Vec<(String, String)> {
+    let mut env_secrets = Vec::new();
+    for (name, value) in std::env::vars_os() {
+        if !is_secret_name_units(name.as_encoded_bytes()) {
+            continue;
+        }
+        if let (Ok(name), Ok(value)) = (name.into_string(), value.into_string()) {
+            add_value(&mut env_secrets, &name, &value, false);
+        }
+    }
+    env_secrets
+}
+
+fn build_literal_regex(entries: &[(String, String)], size_limit: usize) -> Option<Regex> {
+    let total_len: usize = entries.iter().map(|(_, v)| v.len() + 1).sum();
+    let mut pattern = String::with_capacity(total_len + total_len / 4);
+    for (idx, (_, value)) in entries.iter().enumerate() {
+        if idx > 0 {
+            pattern.push('|');
+        }
+        pattern.push_str(&regex::escape(value));
+    }
+    RegexBuilder::new(&pattern)
+        .size_limit(size_limit)
+        .build()
+        .ok()
+}
+
+fn find_sequential(entries: &[(String, String)], text: &str) -> Option<String> {
+    entries
         .iter()
         .find(|(_, value)| text.contains(value.as_str()))
         .map(|(label, _)| label.clone())
 }
 
+fn mask_sequential<'a>(entries: &[(String, String)], text: &'a str) -> Cow<'a, str> {
+    let mut masked = Cow::Borrowed(text);
+    for (_, value) in entries {
+        if masked.contains(value.as_str()) {
+            masked = Cow::Owned(masked.replace(value.as_str(), MASK));
+        }
+    }
+    masked
+}
+
+impl CompiledSecrets {
+    fn empty() -> Self {
+        Self {
+            entries: Vec::new(),
+            matcher: SecretMatcher::Empty,
+            max_len: 0,
+            any_contains_star: false,
+        }
+    }
+
+    fn build(
+        env_secrets: &[(String, String)],
+        registered: &[(String, String)],
+        size_limit: usize,
+    ) -> Self {
+        let mut entries = Vec::with_capacity(env_secrets.len() + registered.len());
+        entries.extend(env_secrets.iter().cloned());
+        entries.extend(registered.iter().cloned());
+        entries.sort_by(|(_, left), (_, right)| right.len().cmp(&left.len()).then(left.cmp(right)));
+        entries.dedup_by(|(_, left), (_, right)| left == right);
+        if entries.is_empty() {
+            return Self::empty();
+        }
+        let max_len = entries[0].1.len();
+        let any_contains_star = entries.iter().any(|(_, v)| v.as_bytes().contains(&b'*'));
+        let matcher = match build_literal_regex(&entries, size_limit) {
+            Some(re) => SecretMatcher::Regex(re),
+            None => SecretMatcher::Fallback,
+        };
+        Self {
+            entries,
+            matcher,
+            max_len,
+            any_contains_star,
+        }
+    }
+
+    fn find(&self, text: &str) -> Option<String> {
+        if text.len() < MIN_SECRET_CHARS {
+            return None;
+        }
+        match &self.matcher {
+            SecretMatcher::Empty => None,
+            SecretMatcher::Regex(re) => self.find_with_regex(re, text),
+            SecretMatcher::Fallback => find_sequential(&self.entries, text),
+        }
+    }
+
+    fn find_with_regex(&self, re: &Regex, text: &str) -> Option<String> {
+        let first = re.find(text)?;
+        let matched = first.as_str();
+        let idx = self
+            .entries
+            .binary_search_by(|(_, candidate)| {
+                matched
+                    .len()
+                    .cmp(&candidate.len())
+                    .then_with(|| candidate.as_str().cmp(matched))
+            })
+            .expect("regex match must come from compiled secret entries");
+        let tail = &text[first.start()..];
+        for (label, value) in &self.entries[..idx] {
+            if tail.contains(value.as_str()) {
+                return Some(label.clone());
+            }
+        }
+        Some(self.entries[idx].0.clone())
+    }
+
+    fn mask<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if text.len() < MIN_SECRET_CHARS {
+            return Cow::Borrowed(text);
+        }
+        match &self.matcher {
+            SecretMatcher::Empty => Cow::Borrowed(text),
+            SecretMatcher::Regex(re) => self.mask_with_regex(re, text),
+            SecretMatcher::Fallback => mask_sequential(&self.entries, text),
+        }
+    }
+
+    fn mask_with_regex<'a>(&self, re: &Regex, text: &'a str) -> Cow<'a, str> {
+        let Some(first) = re.find(text) else {
+            return Cow::Borrowed(text);
+        };
+        if self.any_contains_star {
+            return mask_sequential(&self.entries, text);
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut cursor = 0;
+        let mut next_match = Some(first);
+        while let Some(m) = next_match {
+            let start = cursor + m.start();
+            let end = cursor + m.end();
+            out.push_str(&text[cursor..start]);
+            if let Some(cluster_end) = self.overlapping_cluster_end(re, text, start, end) {
+                let masked_cluster = mask_sequential(&self.entries, &text[start..cluster_end]);
+                out.push_str(&masked_cluster);
+                cursor = cluster_end;
+            } else {
+                out.push_str(MASK);
+                cursor = end;
+            }
+            next_match = re.find(&text[cursor..]);
+        }
+        out.push_str(&text[cursor..]);
+        Cow::Owned(out)
+    }
+
+    fn overlapping_cluster_end(
+        &self,
+        re: &Regex,
+        text: &str,
+        start: usize,
+        end: usize,
+    ) -> Option<usize> {
+        if self.entries.len() < 2 {
+            return None;
+        }
+        let base_str = &text[start..end];
+        let mut cluster_end = end;
+        let mut overlapped = false;
+        let mut probe = text.ceil_char_boundary(start + 1);
+        while probe < cluster_end {
+            let window_end =
+                text.ceil_char_boundary(cluster_end.saturating_add(self.max_len).min(text.len()));
+            let Some(m) = re.find(&text[probe..window_end]) else {
+                break;
+            };
+            let m_start = probe + m.start();
+            if m_start >= cluster_end {
+                break;
+            }
+            let m_end = probe + m.end();
+            if m_end > cluster_end {
+                let m_str = &text[m_start..m_end];
+                let higher_priority = m_str.len() > base_str.len()
+                    || (m_str.len() == base_str.len() && m_str < base_str);
+                if overlapped || higher_priority {
+                    overlapped = true;
+                    cluster_end = m_end;
+                }
+            }
+            probe = text.ceil_char_boundary(m_start + 1);
+        }
+        overlapped.then_some(cluster_end)
+    }
+
+    fn collect_known_spans(&self, text: &str, spans: &mut Vec<(usize, usize)>) {
+        let start_at = match &self.matcher {
+            SecretMatcher::Empty => return,
+            SecretMatcher::Regex(re) => {
+                let Some(first) = re.find(text) else {
+                    return;
+                };
+                first.start()
+            }
+            SecretMatcher::Fallback => 0,
+        };
+        let tail = &text[start_at..];
+        for (_, value) in &self.entries {
+            for (rel, _) in tail.match_indices(value.as_str()) {
+                let start = start_at + rel;
+                spans.push((start, start + value.len()));
+            }
+        }
+    }
+}
+
+fn store_compiled_cache(
+    cache: &mut SnapshotCache,
+    env_secrets: Vec<(String, String)>,
+    registered: &RegisteredStore,
+) -> Arc<CompiledSecrets> {
+    let compiled = Arc::new(CompiledSecrets::build(
+        &env_secrets,
+        &registered.entries,
+        DEFAULT_MATCHER_SIZE_LIMIT,
+    ));
+    cache.initialized = true;
+    cache.registered_version = registered.version;
+    cache.env_secrets = env_secrets;
+    cache.compiled = Arc::clone(&compiled);
+    compiled
+}
+
+#[cfg(windows)]
+fn compiled_secrets() -> Arc<CompiledSecrets> {
+    let reg_ver = REGISTERED_VERSION.load(Ordering::Acquire);
+    let block = win_env::EnvBlock::read();
+    {
+        let cache = CACHE.read_or_recover();
+        if cache.initialized
+            && cache.registered_version == reg_ver
+            && cache.raw_env.as_slice() == block.as_slice()
+        {
+            return Arc::clone(&cache.compiled);
+        }
+    }
+    drop(block);
+    refresh_cache_windows()
+}
+
+#[cfg(windows)]
+fn refresh_cache_windows() -> Arc<CompiledSecrets> {
+    let mut cache = CACHE.write_or_recover();
+    let block = win_env::EnvBlock::read();
+    let env_secrets = parse_utf16_env_block(block.as_slice());
+    let registered = REGISTERED.read_or_recover();
+    cache.raw_env.clear();
+    cache.raw_env.extend_from_slice(block.as_slice());
+    if cache.initialized
+        && cache.registered_version == registered.version
+        && cache.env_secrets == env_secrets
+    {
+        return Arc::clone(&cache.compiled);
+    }
+    store_compiled_cache(&mut cache, env_secrets, &registered)
+}
+
+#[cfg(not(windows))]
+fn compiled_secrets() -> Arc<CompiledSecrets> {
+    let reg_ver = REGISTERED_VERSION.load(Ordering::Acquire);
+    let env_secrets = collect_env_secrets();
+    {
+        let cache = CACHE.read_or_recover();
+        if cache.initialized
+            && cache.registered_version == reg_ver
+            && cache.env_secrets == env_secrets
+        {
+            return Arc::clone(&cache.compiled);
+        }
+    }
+    refresh_cache_unix()
+}
+
+#[cfg(not(windows))]
+fn refresh_cache_unix() -> Arc<CompiledSecrets> {
+    let mut cache = CACHE.write_or_recover();
+    let env_secrets = collect_env_secrets();
+    let registered = REGISTERED.read_or_recover();
+    store_compiled_cache(&mut cache, env_secrets, &registered)
+}
+
+#[cfg(test)]
+fn known() -> Vec<(String, String)> {
+    compiled_secrets().entries.clone()
+}
+
+/// The label of a secret value that `text` contains, if any.
+pub fn find(text: &str) -> Option<String> {
+    if text.len() < MIN_SECRET_CHARS {
+        return None;
+    }
+    compiled_secrets().find(text)
+}
+
+fn number_too_short(number: &serde_json::Number) -> bool {
+    if let Some(u) = number.as_u64() {
+        return u < 10_000_000;
+    }
+    if let Some(i) = number.as_i64() {
+        return i > -1_000_000 && i < 10_000_000;
+    }
+    false
+}
+
+fn is_trivially_clean_json(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(_) => true,
+        Value::String(text) => text.len() < MIN_SECRET_CHARS,
+        Value::Number(number) => number_too_short(number),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(map) => map.is_empty(),
+    }
+}
+
+fn walk_json(compiled: &CompiledSecrets, value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => compiled.find(text),
+        Value::Number(number) => {
+            if number_too_short(number) {
+                None
+            } else {
+                compiled.find(&number.to_string())
+            }
+        }
+        Value::Array(items) => items.iter().find_map(|item| walk_json(compiled, item)),
+        Value::Object(map) => map
+            .iter()
+            .find_map(|(key, item)| compiled.find(key).or_else(|| walk_json(compiled, item))),
+        Value::Null | Value::Bool(_) => None,
+    }
+}
+
+fn find_in_json_with(compiled: &CompiledSecrets, value: &Value) -> Option<String> {
+    if compiled.entries.is_empty() {
+        return None;
+    }
+    walk_json(compiled, value)
+}
+
 /// The label of a secret value that any string, number or key in `value`
 /// contains.
 pub fn find_in_json(value: &Value) -> Option<String> {
-    fn walk(known: &[(String, String)], value: &Value) -> Option<String> {
-        match value {
-            Value::String(text) => find_with(known, text),
-            Value::Number(number) => find_with(known, &number.to_string()),
-            Value::Array(items) => items.iter().find_map(|item| walk(known, item)),
-            Value::Object(map) => map
-                .iter()
-                .find_map(|(key, item)| find_with(known, key).or_else(|| walk(known, item))),
-            _ => None,
-        }
+    if is_trivially_clean_json(value) {
+        return None;
     }
-    walk(&known(), value)
+    find_in_json_with(&compiled_secrets(), value)
 }
 
 /// A JSON parse error by kind and position only. serde's own message quotes
@@ -322,13 +874,10 @@ pub fn json_error_at(error: &serde_json::Error) -> String {
 
 /// `text` with every known secret value replaced by [`MASK`].
 pub fn mask(text: &str) -> Cow<'_, str> {
-    let mut masked = Cow::Borrowed(text);
-    for (_, value) in known() {
-        if masked.contains(value.as_str()) {
-            masked = Cow::Owned(masked.replace(value.as_str(), MASK));
-        }
+    if text.len() < MIN_SECRET_CHARS {
+        return Cow::Borrowed(text);
     }
-    masked
+    compiled_secrets().mask(text)
 }
 
 fn form_prefix_match_len(text: &[u8], form: &str, pct_ci: bool) -> usize {
@@ -398,12 +947,11 @@ fn mask_spans(text: &str, mut spans: Vec<(usize, usize)>) -> String {
 /// short or plain to be a secret.
 #[must_use]
 pub fn mask_with(text: &str, key: &str) -> String {
-    let mut spans = Vec::new();
-    for (_, value) in known() {
-        for (start, _) in text.match_indices(value.as_str()) {
-            spans.push((start, start + value.len()));
-        }
+    if text.len() < MIN_SECRET_CHARS {
+        return text.to_string();
     }
+    let mut spans = Vec::new();
+    compiled_secrets().collect_known_spans(text, &mut spans);
     let key = key.trim();
     if is_secret_value(key, true) {
         collect_form_spans(text, key, false, &mut spans);
@@ -420,389 +968,5 @@ pub fn mask_with(text: &str, key: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn a_sent_key_is_masked_whole_or_cut_and_a_plain_one_is_not() {
-        let key = " made-up-grebe-é-51 ";
-        for (text, masked) in [
-            ("key made-up-grebe-é-51 refused", "key *** refused"),
-            ("key made-up-grebe-é", "key ***"),
-            ("key made-up-grebe-é... refused", "key ***... refused"),
-            ("key made-up-grebe-", "key made-up-grebe-"),
-        ] {
-            assert_eq!(mask_with(text, key), masked);
-        }
-        assert_eq!(
-            mask_with("a made-up-16-chars b", "made-up-16-chars-51"),
-            "a *** b"
-        );
-        assert_eq!(mask_with("a made-up-9 b", "made-up-9"), "a *** b");
-        assert_eq!(
-            mask_with("keys start with sk-proj-", "sk-proj-madeup5150"),
-            "keys start with sk-proj-"
-        );
-        assert_eq!(mask_with("a dummy-key b", "dummy-key"), "a dummy-key b");
-        assert_eq!(mask_with("a k b", "k"), "a k b");
-
-        register("tern.api_key", "made-up-registered-tern-12");
-        assert_eq!(mask_with("a made-up-registered-tern-12 b", ""), "a *** b");
-    }
-
-    #[test]
-    fn a_sent_key_is_masked_where_a_reply_escapes_it() {
-        let key = "made-up-plovers-long/51+50/tail-4242=";
-        for (text, masked) in [
-            (
-                r"key made-up-plovers-long\/51+50\/tail-4242= here",
-                "key *** here",
-            ),
-            (
-                "key=made-up-plovers-long%2F51%2B50%2Ftail-4242%3D&a=b",
-                "key=***&a=b",
-            ),
-            (
-                "key made-up-plovers-long/51+50/tail-4242= here",
-                "key *** here",
-            ),
-            (r"key made-up-plovers-long\/51", "key ***"),
-        ] {
-            assert_eq!(mask_with(text, key), masked);
-        }
-    }
-
-    #[test]
-    fn mask_with_merges_overlapping_spans_and_matches_percent_escape_hex_case() {
-        let key = "sk-a/b-long-secret-123456=";
-        for text in [
-            "bad sk-a%2Fb-long-secret-123456%3D",
-            "bad sk-a%2fb-long-secret-123456%3d",
-            "bad sk-a%2fb-long-secret-123456%3D",
-        ] {
-            assert_eq!(mask_with(text, key), "bad ***", "{text}");
-        }
-        assert_eq!(
-            mask_with("bad sk-a%2fB-long-secret-123456=", key),
-            "bad sk-a%2fB-long-secret-123456="
-        );
-        assert_eq!(
-            mask_with("bad made-up-pct%2F-key-51", "made-up-pct%2f-key-51"),
-            "bad made-up-pct%2F-key-51"
-        );
-        assert_eq!(
-            mask_with("made-up-grebe-è-51", "made-up-grebe-é-51"),
-            "made-up-grebe-è-51"
-        );
-        assert_eq!(mask_with("made-up-9", "made-up-9"), "***");
-
-        register("prefix.api_key", "made-up-prefix-99");
-        assert_eq!(
-            mask_with(
-                "key made-up-prefix-99-tail-42 refused",
-                "made-up-prefix-99-tail-42"
-            ),
-            "key *** refused"
-        );
-        register("outer.api_key", "outer-made-up-inner-88-end");
-        assert_eq!(
-            mask_with("key outer-made-up-inner-88-end refused", "made-up-inner-88"),
-            "key *** refused"
-        );
-        assert_eq!(
-            mask_with("made-up-prefix-99made-up-other-77", "made-up-other-77"),
-            "******"
-        );
-        assert_eq!(
-            mask_with(
-                "a made-up-prefix-99 b made-up-other-77 c",
-                "made-up-other-77"
-            ),
-            "a *** b *** c"
-        );
-    }
-
-    #[test]
-    fn credential_names_are_recognised_and_locations_are_not() {
-        for name in [
-            "OPENAI_API_KEY",
-            "TELEGRAM_BOT_TOKEN",
-            "SLACK_SIGNING_SECRET",
-            "EMAIL_PASSWORD",
-            "OPENAI_APIKEY",
-            "api_key",
-            "client-secret",
-            "db.passphrase",
-            "AWS_CREDENTIALS",
-            "GITHUB_PAT",
-        ] {
-            assert!(
-                is_secret_name(name),
-                "{name} was not taken for a credential"
-            );
-        }
-        for name in [
-            "GITHUB_APP_PRIVATE_KEY_PATH",
-            "GOOGLE_APPLICATION_CREDENTIALS_FILE",
-            "api_key_env",
-            "MODAL_TOKEN_ID",
-            "TOKENIZERS_PARALLELISM",
-            "SSH_AUTH_SOCK",
-            "HERMES_HOME",
-            "",
-        ] {
-            assert!(!is_secret_name(name), "{name} was taken for a credential");
-        }
-    }
-
-    #[test]
-    fn identifier_names_shaped_like_credentials_are_not_secrets() {
-        for name in [
-            "GIT_CONFIG_KEY_0",
-            "GIT_CONFIG_KEY_12",
-            "HERMES_SESSION_KEY",
-            "HERMES_DASHBOARD_OIDC_TOKEN_ENDPOINT",
-        ] {
-            assert!(!is_secret_name(name), "{name} was taken for a credential");
-        }
-        assert!(is_secret_name("AWS_SESSION_TOKEN"));
-    }
-
-    #[test]
-    fn other_common_credential_names_are_recognised() {
-        for name in [
-            "PGPASSWORD",
-            "MYSQL_PWD",
-            "SMTP_PASS",
-            "DB_PASS",
-            "NPM_AUTH",
-            "Authorization",
-            "Cookie",
-            "Proxy-Authorization",
-        ] {
-            assert!(
-                is_secret_name(name),
-                "{name} was not taken for a credential"
-            );
-        }
-        for name in [
-            "PGPASSWORD_FILE",
-            "PWD",
-            "OLDPWD",
-            "PASS_THROUGH_ENV",
-            "HERMES_AUTH_DEFAULT_PROVIDER",
-            "HERMES_DASHBOARD_COOKIE_SECURE",
-        ] {
-            assert!(!is_secret_name(name), "{name} was taken for a credential");
-        }
-    }
-
-    #[test]
-    fn documented_placeholder_keys_are_not_secrets() {
-        for value in [
-            "not-needed",
-            "lm-studio",
-            "LM-Studio",
-            "no-key-required",
-            "sk-no-key-required",
-            "dummy-key",
-        ] {
-            assert!(
-                !is_secret_value(value, false),
-                "{value} was taken for a secret"
-            );
-        }
-    }
-
-    #[test]
-    fn settings_about_a_credential_are_not_secrets() {
-        for name in [
-            "OPENVIKING_API_KEY_TYPE",
-            "HERMES_CHRONOS_TOKEN_LEEWAY_SECONDS",
-            "HERMES_ALLOW_SECRET_STDOUT",
-            "agent_key_expires_at",
-            "agent_key_obtained_at",
-            "agent_key_expires_in",
-        ] {
-            assert!(!is_secret_name(name), "{name} was taken for a credential");
-        }
-    }
-
-    #[test]
-    fn a_scheme_is_stripped_only_from_an_authorization_value_with_a_real_credential() {
-        // Made up.
-        register("config.mcp.headers.Authorization", "Bearer not-needed");
-        register("config.proxy.Authorization", "basic abc");
-        register("config.db.password", "Basic ordinary-settings-2");
-        register("config.api.Authorization", "bEaReR made-up-mixed-case-71");
-
-        assert_eq!(find("Bearer not-needed"), None);
-        assert_eq!(find("basic abc"), None);
-        assert_eq!(find("ordinary-settings-2"), None);
-        assert_eq!(
-            find("Basic ordinary-settings-2").as_deref(),
-            Some("config.db.password")
-        );
-        assert_eq!(
-            find("made-up-mixed-case-71").as_deref(),
-            Some("config.api.Authorization")
-        );
-    }
-
-    #[test]
-    fn the_token_in_an_authorization_value_is_found_without_its_scheme() {
-        // Made up, and joined at run time so secret scanners do not take the
-        // literal for a real header.
-        let header = ["Bearer", "made-up-bearer-ochre-58"].join(" ");
-        register_json(
-            "config",
-            &json!({"mcp": {"headers": {"Authorization": header}}}),
-        );
-
-        assert_eq!(
-            find("token=made-up-bearer-ochre-58").as_deref(),
-            Some("config.mcp.headers.Authorization")
-        );
-        assert_eq!(mask(&header), "***");
-    }
-
-    #[test]
-    fn a_number_under_a_credential_key_is_registered_and_found() {
-        // Made up.
-        register_json(
-            "config",
-            &json!({"vault": {"pin_password": 27_182_818_284_u64}}),
-        );
-
-        assert_eq!(
-            find_in_json(&json!({"body": 27_182_818_284_u64})).as_deref(),
-            Some("config.vault.pin_password")
-        );
-        assert_eq!(mask("pin 27182818284"), "pin ***");
-    }
-
-    #[test]
-    fn short_plain_path_and_reference_values_are_not_secrets() {
-        for value in [
-            "hunter2",
-            "required",
-            "disabled",
-            "/etc/key.pem",
-            "~/.ssh/id",
-            "C:\\keys\\a",
-            "${OPENAI_API_KEY}",
-        ] {
-            assert!(
-                !is_secret_value(value, false),
-                "{value} was taken for a secret"
-            );
-        }
-        for value in [
-            "hunter2!x",
-            "correcthorsebatterystaple",
-            "made-up-0123456789",
-        ] {
-            assert!(
-                is_secret_value(value, false),
-                "{value} was not taken for a secret"
-            );
-        }
-        // A credential file holds no paths, so only the path rule lifts.
-        for value in ["/etc/key.pem", "~/.ssh/id", "C:\\keys\\a"] {
-            assert!(
-                is_secret_value(value, true),
-                "{value} was not taken for a secret"
-            );
-        }
-        for value in ["hunter2", "${OPENAI_API_KEY}", "not-needed"] {
-            assert!(
-                !is_secret_value(value, true),
-                "{value} was taken for a secret"
-            );
-        }
-    }
-
-    #[test]
-    fn registered_config_values_are_found_and_masked() {
-        // Made up.
-        let config = json!({
-            "llm_providers": {"custom": {"api_key": "made-up-registered-heron-77", "api_key_env": "SOME_VAR_NAME_LONG"}},
-            "platforms": [{"token": "short"}],
-        });
-        register_json("config", &config);
-
-        assert_eq!(
-            find("send made-up-registered-heron-77 out").as_deref(),
-            Some("config.llm_providers.custom.api_key")
-        );
-        assert_eq!(find("SOME_VAR_NAME_LONG"), None);
-        assert_eq!(
-            find_in_json(&json!({"args": ["x", {"made-up-registered-heron-77": 1}]})).as_deref(),
-            Some("config.llm_providers.custom.api_key")
-        );
-        assert_eq!(mask("a made-up-registered-heron-77 b"), "a *** b");
-        assert!(matches!(mask("nothing here"), Cow::Borrowed(_)));
-    }
-
-    #[test]
-    fn a_value_holding_another_is_masked_whole() {
-        register("outer", "made-up-outer-made-up-inner-1");
-        register("inner", "made-up-inner-1");
-
-        assert_eq!(mask("x made-up-outer-made-up-inner-1 y"), "x *** y");
-        assert_eq!(mask("x made-up-inner-1 y"), "x *** y");
-    }
-
-    #[test]
-    fn mask_secret_and_preview_handle_empty_short_long_and_multibyte() {
-        assert_eq!(mask_secret(""), "(empty)");
-        assert_eq!(mask_secret("short-secret"), "********");
-        assert_eq!(mask_secret("ééééééééééééééééééé"), "********");
-        // Built at run time so the release secret scan does not flag the fixture.
-        let key = format!("{}-1234567890abcdefwxyz", "sk");
-        assert_eq!(mask_secret(&key), "sk-1***wxyz");
-        assert_eq!(mask_secret("αβγδεζηθικλμνξοπρστυ"), "αβ***τυ");
-
-        assert_eq!(mask_secret_preview("", false, 5, "***"), "(empty)");
-        assert_eq!(mask_secret_preview("abcd", false, 5, "***"), "***");
-        assert_eq!(mask_secret_preview("abcde", false, 5, "***"), "***bcde");
-        assert_eq!(mask_secret_preview("αβγδεζ", false, 5, "***"), "***εζ");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn known_skips_non_utf8_environment_entries() {
-        use std::ffi::OsString;
-        use std::os::unix::ffi::OsStringExt;
-
-        const CHILD_FLAG: &str = "HERMES_SECRET_VALUES_NON_UTF8_CHILD";
-        if std::env::var_os(CHILD_FLAG).is_none() {
-            let qualified = concat!(module_path!(), "::known_skips_non_utf8_environment_entries");
-            let (_, test_name) = qualified.split_once("::").unwrap();
-            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-            cmd.args(["--exact", test_name, "--nocapture"])
-                .env(CHILD_FLAG, "1")
-                .env(
-                    "HERMES_BAD_UTF8_TOKEN",
-                    OsString::from_vec(vec![0xff, 0xfe]),
-                );
-            if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
-                cmd.env(
-                    "LLVM_PROFILE_FILE",
-                    std::env::current_dir().unwrap().join(profile),
-                );
-            }
-            let output =
-                crate::git::output_within_timeout(&mut cmd, std::time::Duration::from_secs(15))
-                    .expect("child test timed out");
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let passed = output.status.success() && stdout.contains("1 passed");
-            assert!(passed, "child test {test_name} failed:\n{stdout}");
-            return;
-        }
-        assert!(!known()
-            .iter()
-            .any(|(name, _)| name == "HERMES_BAD_UTF8_TOKEN"));
-    }
-}
+#[path = "secret_values_tests.rs"]
+mod tests;
