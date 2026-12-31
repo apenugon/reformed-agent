@@ -7,19 +7,47 @@
 //!
 //! All scanners run in strict linear time without backtracking or panicking.
 
+use std::borrow::Cow;
+use std::sync::LazyLock;
+
+use regex::Regex;
+
 #[path = "credential_keys.rs"]
 mod credential_keys;
 
+#[cfg(test)]
 pub(super) use credential_keys::is_credential_key;
+#[cfg(not(test))]
+use credential_keys::is_credential_key;
 #[cfg(test)]
 use credential_keys::split_key_words;
 use credential_keys::{
-    has_word, is_code_expression, is_dotted_code_ref, is_non_secret_value, is_numeric_literal,
-    is_skip_value, is_uppercase_env_key, is_word_byte,
+    is_code_expression, is_dotted_code_ref, is_non_secret_value, is_numeric_literal, is_skip_value,
+    is_uppercase_env_key, is_word_byte,
 };
 
 const MAX_KEY_BYTES: usize = 128;
 const MAX_JSON_ESCAPE_SLASHES: usize = 7;
+
+static ENV_CUE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"KEY|TOKEN|SECRET|PASS|CREDENTIAL|AUTH").expect("valid env cue regex")
+});
+
+static PASSWORD_TOKEN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i-u)password|passwd|pwd").expect("valid password token regex"));
+
+static CRED_KEY_CUE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i-u)key|token|secret|pass|pwd|bearer|credential|pin|jwt|pat")
+        .expect("valid credential key cue regex")
+});
+
+static QUOTE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"["']"#).expect("valid quote regex"));
+
+#[inline]
+fn has_credential_key_cue(key: &str) -> bool {
+    key.len() >= 3 && CRED_KEY_CUE_RE.is_match(key)
+}
 
 fn take_while_end(bytes: &[u8], start: usize, pred: fn(&u8) -> bool) -> usize {
     start + bytes[start..].iter().take_while(|&&b| pred(&b)).count()
@@ -29,44 +57,72 @@ fn is_hspace(b: &u8) -> bool {
     b" \t".contains(b)
 }
 
-pub(super) fn mask_token(value: &str) -> String {
+pub(super) fn write_masked_token(value: &str, out: &mut String) {
+    if value.len() < 18 {
+        out.push_str("***");
+        return;
+    }
+    if value.is_ascii() {
+        out.push_str(&value[..6]);
+        out.push_str("...");
+        out.push_str(&value[value.len() - 4..]);
+        return;
+    }
     let count = value.chars().count();
     if count < 18 {
-        return "***".to_string();
+        out.push_str("***");
+        return;
     }
-    let head: String = value.chars().take(6).collect();
-    let tail: String = value.chars().skip(count - 4).collect();
-    format!("{head}...{tail}")
+    let head_end = value.char_indices().nth(6).map_or(value.len(), |(i, _)| i);
+    let tail_start = value
+        .char_indices()
+        .nth(count - 4)
+        .map_or(value.len(), |(i, _)| i);
+    out.push_str(&value[..head_end]);
+    out.push_str("...");
+    out.push_str(&value[tail_start..]);
 }
 
-fn mask_scalar(value: &str) -> String {
+#[cfg(test)]
+pub(super) fn mask_token(value: &str) -> String {
+    let mut out = String::new();
+    write_masked_token(value, &mut out);
+    out
+}
+
+fn write_masked_scalar(value: &str, out: &mut String) {
     // Retaining only part of an escape or doubled quote can invalidate an enclosing scalar.
     if value.contains('\\')
         || value.contains("''")
         || is_numeric_literal(value)
         || value.as_bytes().iter().any(u8::is_ascii_whitespace)
     {
-        "***".to_string()
+        out.push_str("***");
     } else {
-        mask_token(value)
+        write_masked_token(value, out);
     }
 }
 
 /// Cheap ASCII keyword gate for uppercase `KEY=value` environment assignments.
+#[cfg(test)]
 pub(super) fn may_have_assignment_key(text: &str) -> bool {
-    let has_kw = "KEY|TOKEN|SECRET|PASS|CREDENTIAL|AUTH"
-        .split('|')
-        .any(|w| text.contains(w));
-    text.contains('=') && (!text.is_ascii() || has_kw)
+    text.contains('=') && (!text.is_ascii() || ENV_CUE_RE.is_match(text))
+}
+
+#[cfg(test)]
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 /// Cheap ASCII keyword gate for `password`/`passwd`/`pwd` assignments.
+#[cfg(test)]
 pub(super) fn may_have_password_key(text: &str) -> bool {
     text.contains(['=', ':'])
-        && (!text.is_ascii() || {
-            let lower = text.to_ascii_lowercase();
-            lower.contains("pass") || lower.contains("pwd")
-        })
+        && (!text.is_ascii()
+            || contains_ascii_ci(text.as_bytes(), b"pass")
+            || contains_ascii_ci(text.as_bytes(), b"pwd"))
 }
 
 fn scan_key_end(bytes: &[u8], start: usize) -> usize {
@@ -138,23 +194,46 @@ fn parse_json_key_header(
     let key_end = scan_key_end(bytes, key_start);
     let close_q = take_while_end(bytes, key_end, |b| *b == b'\\');
     let close_slashes = close_q - key_end;
-    if key_end == key_start
+    if key_end - key_start < 3
         || close_slashes > open_slashes
         || close_slashes > MAX_JSON_ESCAPE_SLASHES
         || bytes.get(close_q) != Some(&key_quote)
-        || !is_credential_key(&text[key_start..key_end])
     {
         return None;
     }
     let sep_pos = take_while_end(bytes, close_q + 1, u8::is_ascii_whitespace);
-    (bytes.get(sep_pos) == Some(&b':')).then(|| JsonKeyHeader {
+    if bytes.get(sep_pos) != Some(&b':') {
+        return None;
+    }
+    let key = &text[key_start..key_end];
+    if !has_credential_key_cue(key) || !is_credential_key(key) {
+        return None;
+    }
+    Some(JsonKeyHeader {
         key_quote,
         close_slashes,
         val_start: take_while_end(bytes, sep_pos + 1, u8::is_ascii_whitespace),
     })
 }
 
-fn try_redact_json_quoted(text: &str, hdr: &JsonKeyHeader) -> Option<(usize, String)> {
+enum JsonValueEdit {
+    Quoted {
+        val_start: usize,
+        esc_len: usize,
+        quote: u8,
+        inner_start: usize,
+        inner_end: usize,
+        close_end: usize,
+    },
+    Bare {
+        val_start: usize,
+        end: usize,
+        esc_len: usize,
+        quote: u8,
+    },
+}
+
+fn try_redact_json_quoted(text: &str, hdr: &JsonKeyHeader) -> Option<JsonValueEdit> {
     let (bytes, quote_pos) = (text.as_bytes(), hdr.val_start + hdr.close_slashes);
     let &val_quote = bytes.get(quote_pos)?;
     if !b"\"'".contains(&val_quote) || !bytes[hdr.val_start..quote_pos].iter().all(|&b| b == b'\\')
@@ -162,15 +241,23 @@ fn try_redact_json_quoted(text: &str, hdr: &JsonKeyHeader) -> Option<(usize, Str
         return None;
     }
     let close_end = find_closing_quote(bytes, quote_pos + 1, val_quote, hdr.close_slashes, false)?;
-    let inner = &text[quote_pos + 1..close_end - 1 - hdr.close_slashes];
+    let inner_start = quote_pos + 1;
+    let inner_end = close_end - 1 - hdr.close_slashes;
+    let inner = &text[inner_start..inner_end];
     if is_skip_value(inner, hdr.key_quote == b'"' && val_quote == b'"') {
         return None;
     }
-    let (esc, q) = (&text[hdr.val_start..quote_pos], val_quote as char);
-    Some((close_end, format!("{esc}{q}{}{esc}{q}", mask_scalar(inner))))
+    Some(JsonValueEdit::Quoted {
+        val_start: hdr.val_start,
+        esc_len: hdr.close_slashes,
+        quote: val_quote,
+        inner_start,
+        inner_end,
+        close_end,
+    })
 }
 
-fn try_redact_json_bare(text: &str, hdr: &JsonKeyHeader) -> Option<(usize, String)> {
+fn try_redact_json_bare(text: &str, hdr: &JsonKeyHeader) -> Option<JsonValueEdit> {
     let bytes = text.as_bytes();
     let end = take_while_end(bytes, hdr.val_start, |b| {
         b.is_ascii_alphanumeric() || b"_.+-/=".contains(b)
@@ -180,56 +267,111 @@ fn try_redact_json_bare(text: &str, hdr: &JsonKeyHeader) -> Option<(usize, Strin
     if skip || is_dotted_code_ref(raw) {
         return None;
     }
-    let (esc, q) = ("\\".repeat(hdr.close_slashes), hdr.key_quote as char);
-    Some((end, format!("{esc}{q}***{esc}{q}")))
+    Some(JsonValueEdit::Bare {
+        val_start: hdr.val_start,
+        end,
+        esc_len: hdr.close_slashes,
+        quote: hdr.key_quote,
+    })
 }
 
-fn match_json_field(text: &str, pos: usize, open_slashes: usize) -> Option<(usize, usize, String)> {
+fn match_json_field(text: &str, pos: usize, open_slashes: usize) -> Option<JsonValueEdit> {
     let hdr = parse_json_key_header(text, pos, open_slashes)?;
-    let (end, masked) =
-        try_redact_json_quoted(text, &hdr).or_else(|| try_redact_json_bare(text, &hdr))?;
-    Some((hdr.val_start, end, masked))
+    try_redact_json_quoted(text, &hdr).or_else(|| try_redact_json_bare(text, &hdr))
 }
 
-fn finish_scan(text: &str, mut out: String, copied: usize) -> String {
-    if copied == 0 {
-        return text.to_string();
+fn apply_json_edit(text: &str, copied: usize, edit: JsonValueEdit, out: &mut String) -> usize {
+    match edit {
+        JsonValueEdit::Quoted {
+            val_start,
+            esc_len,
+            quote,
+            inner_start,
+            inner_end,
+            close_end,
+        } => {
+            out.push_str(&text[copied..val_start]);
+            let esc = &text[val_start..val_start + esc_len];
+            out.push_str(esc);
+            out.push(quote as char);
+            write_masked_scalar(&text[inner_start..inner_end], out);
+            out.push_str(esc);
+            out.push(quote as char);
+            close_end
+        }
+        JsonValueEdit::Bare {
+            val_start,
+            end,
+            esc_len,
+            quote,
+        } => {
+            out.push_str(&text[copied..val_start]);
+            for _ in 0..esc_len {
+                out.push('\\');
+            }
+            out.push(quote as char);
+            out.push_str("***");
+            for _ in 0..esc_len {
+                out.push('\\');
+            }
+            out.push(quote as char);
+            end
+        }
     }
-    out.push_str(&text[copied..]);
-    out
 }
 
 fn may_have_json_field(text: &str) -> bool {
     text.contains(':') && text.contains(['"', '\''])
 }
 
+fn scan_json_fields(text: &str, stop_on_first: bool) -> (Option<String>, bool) {
+    if !may_have_json_field(text) {
+        return (None, false);
+    }
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let Some(m) = QUOTE_RE.find_at(text, pos) else {
+            break;
+        };
+        let i = m.start();
+        let max_back = (i - copied).min(MAX_JSON_ESCAPE_SLASHES);
+        let mut open = 0usize;
+        while open < max_back && bytes[i - 1 - open] == b'\\' {
+            open += 1;
+        }
+        if let Some(edit) = match_json_field(text, i, open) {
+            if stop_on_first {
+                return (None, true);
+            }
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            copied = apply_json_edit(text, copied, edit, buf);
+            pos = copied;
+        } else {
+            pos = i + 1;
+        }
+    }
+    if let Some(ref mut buf) = out {
+        buf.push_str(&text[copied..]);
+    }
+    let changed = out.is_some();
+    (out, changed)
+}
+
 /// Masks quoted and bare numeric/scalar credential fields in JSON, escaped
 /// JSON, and single-quoted object representations.
-pub(super) fn redact_json_fields(text: &str) -> String {
-    if !may_have_json_field(text) {
-        return text.to_string();
+pub(super) fn redact_json_fields(text: &str) -> Cow<'_, str> {
+    match scan_json_fields(text, false).0 {
+        None => Cow::Borrowed(text),
+        Some(updated) => Cow::Owned(updated),
     }
-    let (mut out, mut copied, mut slashes) = (String::with_capacity(text.len()), 0, 0);
-    for (i, byte) in text.bytes().enumerate() {
-        if i < copied {
-            continue;
-        }
-        if byte == b'\\' {
-            slashes += 1;
-            continue;
-        }
-        let open = std::mem::take(&mut slashes);
-        let hit = b"\"'"
-            .contains(&byte)
-            .then(|| match_json_field(text, i, open))
-            .flatten();
-        if let Some((start, end, masked)) = hit {
-            out.push_str(&text[copied..start]);
-            out.push_str(&masked);
-            copied = end;
-        }
-    }
-    finish_scan(text, out, copied)
+}
+
+/// Whether `text` contains at least one credential JSON field that would be masked.
+pub(super) fn has_json_field_match(text: &str) -> bool {
+    scan_json_fields(text, true).1
 }
 
 fn scan_env_value(bytes: &[u8], val_start: usize) -> Option<(usize, usize, usize)> {
@@ -256,41 +398,27 @@ fn scan_env_value(bytes: &[u8], val_start: usize) -> Option<(usize, usize, usize
 
 #[derive(Debug, PartialEq, Eq)]
 enum WordMatch {
-    Replace(usize, usize, String),
+    MaskScalar {
+        start: usize,
+        inner_end: usize,
+        total_end: usize,
+    },
+    ReplaceLiteral {
+        start: usize,
+        end: usize,
+        literal: &'static str,
+    },
     Skip(usize),
 }
 
-type WordMatcher = fn(&str, usize) -> Option<WordMatch>;
-
-fn scan_word_replacements(text: &str, matcher: WordMatcher) -> String {
-    let bytes = text.as_bytes();
-    let (mut out, mut copied, mut cursor) = (String::with_capacity(text.len()), 0usize, 0usize);
-    for i in 0..bytes.len() {
-        if i < cursor {
-            continue;
-        }
-        let at_start = is_word_byte(&bytes[i]) && (i == 0 || !is_word_byte(&bytes[i - 1]));
-        match at_start.then(|| matcher(text, i)).flatten() {
-            Some(WordMatch::Replace(start, end, repl)) => {
-                out.push_str(&text[copied..start]);
-                out.push_str(&repl);
-                copied = end;
-                cursor = end;
-            }
-            Some(WordMatch::Skip(end)) => {
-                cursor = end;
-            }
-            None => {}
-        }
-    }
-    finish_scan(text, out, copied)
+#[inline]
+fn is_env_key_byte(b: u8) -> bool {
+    b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'
 }
 
 fn match_env_assign(text: &str, start: usize) -> Option<WordMatch> {
     let bytes = text.as_bytes();
-    let key_end = take_while_end(bytes, start, |b| {
-        b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_'
-    });
+    let key_end = take_while_end(bytes, start, |b| is_env_key_byte(*b));
     if bytes.get(key_end).is_some_and(is_word_byte) || !is_uppercase_env_key(&text[start..key_end])
     {
         return None;
@@ -304,20 +432,78 @@ fn match_env_assign(text: &str, start: usize) -> Option<WordMatch> {
     if is_skip_value(inner, quoted) {
         return Some(WordMatch::Skip(total_e));
     }
-    let masked = mask_scalar(inner);
-    Some(WordMatch::Replace(
-        inner_s,
-        total_e,
-        format!("{masked}{}", &text[inner_e..total_e]),
-    ))
+    Some(WordMatch::MaskScalar {
+        start: inner_s,
+        inner_end: inner_e,
+        total_end: total_e,
+    })
+}
+
+fn scan_env_assignments(text: &str, stop_on_first: bool) -> (Option<String>, bool) {
+    if !text.contains('=') {
+        return (None, false);
+    }
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut cursor = 0usize;
+    let mut search_pos = 0usize;
+    while search_pos < bytes.len() {
+        let Some(m) = ENV_CUE_RE.find_at(text, search_pos) else {
+            break;
+        };
+        let mut word_start = m.start();
+        while word_start > cursor && is_env_key_byte(bytes[word_start - 1]) {
+            word_start -= 1;
+        }
+        let word_end = take_while_end(bytes, m.end(), |b| is_env_key_byte(*b));
+        if word_start == 0 || !is_word_byte(&bytes[word_start - 1]) {
+            match match_env_assign(text, word_start) {
+                Some(WordMatch::MaskScalar {
+                    start,
+                    inner_end,
+                    total_end,
+                }) => {
+                    if stop_on_first {
+                        return (None, true);
+                    }
+                    let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                    buf.push_str(&text[copied..start]);
+                    write_masked_scalar(&text[start..inner_end], buf);
+                    buf.push_str(&text[inner_end..total_end]);
+                    copied = total_end;
+                    cursor = total_end;
+                    search_pos = total_end;
+                    continue;
+                }
+                Some(WordMatch::Skip(end)) => {
+                    cursor = end;
+                    search_pos = end;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        search_pos = word_end;
+    }
+    if let Some(ref mut buf) = out {
+        buf.push_str(&text[copied..]);
+    }
+    let changed = out.is_some();
+    (out, changed)
 }
 
 /// Masks uppercase `ENV_VAR=value` credential assignments.
-pub(super) fn redact_env_assignments(text: &str) -> String {
-    if !may_have_assignment_key(text) {
-        return text.to_string();
+pub(super) fn redact_env_assignments(text: &str) -> Cow<'_, str> {
+    match scan_env_assignments(text, false).0 {
+        None => Cow::Borrowed(text),
+        Some(updated) => Cow::Owned(updated),
     }
-    scan_word_replacements(text, match_env_assign)
+}
+
+/// Whether `text` contains at least one uppercase `ENV_VAR=value` assignment that would be masked.
+pub(super) fn has_env_assignment_match(text: &str) -> bool {
+    scan_env_assignments(text, true).1
 }
 
 fn scan_password_quoted(bytes: &[u8], val_start: usize) -> Option<(usize, usize, usize)> {
@@ -332,8 +518,11 @@ fn scan_password_quoted(bytes: &[u8], val_start: usize) -> Option<(usize, usize,
 fn match_password_assign(text: &str, start: usize) -> Option<WordMatch> {
     let bytes = text.as_bytes();
     let key_end = take_while_end(bytes, start, u8::is_ascii_alphabetic);
-    let lower = text[start..key_end].to_ascii_lowercase();
-    if !has_word("password|passwd|pwd", &lower) || bytes.get(key_end).is_some_and(is_word_byte) {
+    let key = &text[start..key_end];
+    let is_password_key = key.eq_ignore_ascii_case("password")
+        || key.eq_ignore_ascii_case("passwd")
+        || key.eq_ignore_ascii_case("pwd");
+    if !is_password_key || bytes.get(key_end).is_some_and(is_word_byte) {
         return None;
     }
     let (sep, val_start) = parse_assign_sep(text, key_end)?;
@@ -360,19 +549,70 @@ fn match_password_assign(text: &str, start: usize) -> Option<WordMatch> {
     if is_non_secret_value(inner) {
         return Some(WordMatch::Skip(total_e));
     }
-    Some(WordMatch::Replace(
+    Some(WordMatch::ReplaceLiteral {
         start,
-        total_e,
-        "[REDACTED_PASSWORD]".to_string(),
-    ))
+        end: total_e,
+        literal: "[REDACTED_PASSWORD]",
+    })
+}
+
+fn scan_password_assignments(text: &str, stop_on_first: bool) -> (Option<String>, bool) {
+    if !text.contains(['=', ':']) {
+        return (None, false);
+    }
+    let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut search_pos = 0usize;
+    while search_pos < bytes.len() {
+        let Some(m) = PASSWORD_TOKEN_RE.find_at(text, search_pos) else {
+            break;
+        };
+        let start = m.start();
+        if start == 0 || !is_word_byte(&bytes[start - 1]) {
+            match match_password_assign(text, start) {
+                Some(WordMatch::ReplaceLiteral {
+                    start,
+                    end,
+                    literal,
+                }) => {
+                    if stop_on_first {
+                        return (None, true);
+                    }
+                    let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                    buf.push_str(&text[copied..start]);
+                    buf.push_str(literal);
+                    copied = end;
+                    search_pos = end;
+                    continue;
+                }
+                Some(WordMatch::Skip(end)) => {
+                    search_pos = end;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        search_pos = m.end();
+    }
+    if let Some(ref mut buf) = out {
+        buf.push_str(&text[copied..]);
+    }
+    let changed = out.is_some();
+    (out, changed)
 }
 
 /// Masks `password`/`passwd`/`pwd` assignments with `[REDACTED_PASSWORD]`.
-pub(super) fn redact_password_assignments(text: &str) -> String {
-    if !may_have_password_key(text) {
-        return text.to_string();
+pub(super) fn redact_password_assignments(text: &str) -> Cow<'_, str> {
+    match scan_password_assignments(text, false).0 {
+        None => Cow::Borrowed(text),
+        Some(updated) => Cow::Owned(updated),
     }
-    scan_word_replacements(text, match_password_assign)
+}
+
+/// Whether `text` contains at least one password assignment that would be masked.
+pub(super) fn has_password_assignment_match(text: &str) -> bool {
+    scan_password_assignments(text, true).1
 }
 
 fn strip_config_prefix(body: &str) -> Option<usize> {
@@ -403,6 +643,9 @@ fn parse_config_key(body: &str, start: usize) -> Option<(&str, usize, bool)> {
 
 fn parse_config_assign(body: &str) -> Option<(u8, usize)> {
     let (key, after_key, quoted) = parse_config_key(body, strip_config_prefix(body)?)?;
+    if !has_credential_key_cue(key) {
+        return None;
+    }
     let (sep, val_start) = parse_assign_sep(body, after_key)?;
     let block = body[val_start..].starts_with(['|', '>']);
     let skip = (quoted && sep != b'=' && !block) || (sep == b'=' && is_uppercase_env_key(key));
@@ -454,7 +697,12 @@ fn config_unquoted_span(body: &str, val_start: usize, sep: u8) -> Option<(usize,
     (ok && !is_code_expression(val, sep)).then_some((val_start, val_start + val.len()))
 }
 
-fn redact_config_line(line: &str, block: &mut Option<usize>) -> Option<String> {
+enum ConfigLineEdit {
+    BlockLine { depth: usize, body_len: usize },
+    Scalar { start: usize, end: usize },
+}
+
+fn match_config_line(line: &str, block: &mut Option<usize>) -> Option<ConfigLineEdit> {
     let body = line.trim_end_matches(['\r', '\n']);
     if let Some(indent) = *block {
         let content = body.trim_start_matches([' ', '\t']);
@@ -463,7 +711,10 @@ fn redact_config_line(line: &str, block: &mut Option<usize>) -> Option<String> {
         }
         let depth = body.len() - content.len();
         if depth > indent {
-            return Some(format!("{}***{}", &body[..depth], &line[body.len()..]));
+            return (content != "***").then_some(ConfigLineEdit::BlockLine {
+                depth,
+                body_len: body.len(),
+            });
         }
         *block = None;
     }
@@ -473,31 +724,69 @@ fn redact_config_line(line: &str, block: &mut Option<usize>) -> Option<String> {
         *block = strip_config_prefix(body);
         return None;
     }
-    let (s, e) = if b"#{[|>".contains(&first) {
+    let (start, end) = if b"#{[|>".contains(&first) {
         return None;
     } else if b"\"'".contains(&first) {
         config_quoted_span(body, val_start, first)?
     } else {
         config_unquoted_span(body, val_start, sep)?
     };
-    let inner = &body[s..e];
-    if is_non_secret_value(inner) {
+    if is_non_secret_value(&body[start..end]) {
         return None;
     }
-    let (masked, end) = (mask_scalar(inner), &line[body.len()..]);
-    Some(format!("{}{masked}{}{end}", &body[..s], &body[e..]))
+    Some(ConfigLineEdit::Scalar { start, end })
+}
+
+fn scan_config_assignments(text: &str, stop_on_first: bool) -> (Option<String>, bool) {
+    if !text.contains([':', '=']) {
+        return (None, false);
+    }
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut offset = 0usize;
+    let mut block = None;
+    for line in text.split_inclusive('\n') {
+        if let Some(edit) = match_config_line(line, &mut block) {
+            if stop_on_first {
+                return (None, true);
+            }
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.push_str(&text[copied..offset]);
+            match edit {
+                ConfigLineEdit::BlockLine { depth, body_len } => {
+                    buf.push_str(&line[..depth]);
+                    buf.push_str("***");
+                    buf.push_str(&line[body_len..]);
+                }
+                ConfigLineEdit::Scalar { start, end } => {
+                    buf.push_str(&line[..start]);
+                    write_masked_scalar(&line[start..end], buf);
+                    buf.push_str(&line[end..]);
+                }
+            }
+            copied = offset + line.len();
+        }
+        offset += line.len();
+    }
+    if let Some(ref mut buf) = out {
+        buf.push_str(&text[copied..]);
+    }
+    let changed = out.is_some();
+    (out, changed)
 }
 
 /// Masks lowercase and mixed-case YAML, TOML, and INI credential assignments
 /// (`api_key: ...`, `client_secret: ...`, `private_key: ...`, etc.).
-pub(super) fn redact_config_assignments(text: &str) -> String {
-    if !text.contains([':', '=']) {
-        return text.to_string();
+pub(super) fn redact_config_assignments(text: &str) -> Cow<'_, str> {
+    match scan_config_assignments(text, false).0 {
+        None => Cow::Borrowed(text),
+        Some(updated) => Cow::Owned(updated),
     }
-    let mut block = None;
-    text.split_inclusive('\n')
-        .map(|line| redact_config_line(line, &mut block).unwrap_or_else(|| line.to_string()))
-        .collect()
+}
+
+/// Whether `text` contains at least one config assignment that would be masked.
+pub(super) fn has_config_assignment_match(text: &str) -> bool {
+    scan_config_assignments(text, true).1
 }
 
 #[cfg(test)]

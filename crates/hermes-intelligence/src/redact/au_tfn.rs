@@ -3,13 +3,18 @@
 
 //! Australian Tax File Number (TFN) redaction using the ATO modulo-11 check digit.
 
-use regex::Regex;
+use std::borrow::Cow;
 use std::sync::LazyLock;
+
+use regex::Regex;
 
 use super::PHONE_RE;
 
 const WEIGHTS_9: [u32; 9] = [1, 4, 3, 7, 5, 8, 6, 9, 10];
 const WEIGHTS_8: [u32; 8] = [10, 7, 8, 4, 6, 3, 5, 1];
+
+pub(super) static AU_TFN_CUE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i-u)tfn|tax").expect("valid AU TFN cue regex"));
 
 /// A cue starts a word, follows `_` or a literal `\n`, `\r` or `\t`, or is a
 /// camelCase part. The gaps are bounded so that matching stays linear: up to
@@ -34,20 +39,27 @@ static DIGIT_RUN_RE: LazyLock<Regex> =
 /// Returns `true` when `candidate` contains 8 or 9 ASCII digits (not all zero)
 /// satisfying the ATO modulo-11 checksum.
 pub(super) fn is_valid_au_tfn(candidate: &str) -> bool {
-    let digits: Vec<u32> = candidate
-        .bytes()
-        .filter(u8::is_ascii_digit)
-        .map(|b| u32::from(b - b'0'))
-        .collect();
-    let weights: &[u32] = match digits.len() {
+    let mut digits = [0u32; 9];
+    let mut len = 0usize;
+    for b in candidate.bytes() {
+        if b.is_ascii_digit() {
+            if len == 9 {
+                return false;
+            }
+            digits[len] = u32::from(b - b'0');
+            len += 1;
+        }
+    }
+    let weights: &[u32] = match len {
         8 => &WEIGHTS_8,
         9 => &WEIGHTS_9,
         _ => return false,
     };
-    if digits.iter().all(|&d| d == 0) {
+    let active = &digits[..len];
+    if active.iter().all(|&d| d == 0) {
         return false;
     }
-    let sum: u32 = digits
+    let sum: u32 = active
         .iter()
         .zip(weights)
         .map(|(digit, weight)| digit * weight)
@@ -78,8 +90,11 @@ fn is_masked_across(run: &str, tfn_len: usize) -> bool {
 ///
 /// Taking the TFN away can leave too few digits for the later phone and IP
 /// address steps, so the digits that they would have masked are masked here.
-pub(super) fn redact_au_tfns(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+pub(super) fn redact_au_tfns(text: &str) -> Cow<'_, str> {
+    if !AU_TFN_CUE_RE.is_match(text) {
+        return Cow::Borrowed(text);
+    }
+    let mut out: Option<String> = None;
     let mut copied = 0;
     for caps in AU_TFN_RE.captures_iter(text) {
         let Some((start, tfn)) = caps
@@ -88,8 +103,9 @@ pub(super) fn redact_au_tfns(text: &str) -> String {
         else {
             continue;
         };
-        out.push_str(&text[copied..start]);
-        out.push_str("[REDACTED_TFN]");
+        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+        buf.push_str(&text[copied..start]);
+        buf.push_str("[REDACTED_TFN]");
         copied = start + tfn.len();
 
         let run = DIGIT_RUN_RE
@@ -98,11 +114,16 @@ pub(super) fn redact_au_tfns(text: &str) -> String {
         if is_masked_across(run, tfn.len()) {
             let tail = &run[tfn.len()..];
             let digits = tail.trim_start_matches(|c: char| c.is_whitespace() || "-.".contains(c));
-            out.push_str(&tail[..tail.len() - digits.len()]);
-            out.push_str("[REDACTED_PHONE]");
+            buf.push_str(&tail[..tail.len() - digits.len()]);
+            buf.push_str("[REDACTED_PHONE]");
             copied = start + run.len();
         }
     }
-    out.push_str(&text[copied..]);
-    out
+    match out {
+        None => Cow::Borrowed(text),
+        Some(mut buf) => {
+            buf.push_str(&text[copied..]);
+            Cow::Owned(buf)
+        }
+    }
 }
