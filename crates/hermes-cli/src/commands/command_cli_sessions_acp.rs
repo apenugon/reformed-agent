@@ -1150,6 +1150,78 @@ fn default_sessions_action(stdin_is_terminal: bool, stdout_is_terminal: bool) ->
     }
 }
 
+fn classify_and_sort_sessions(
+    scanned: Vec<ScannedSessionSnapshot>,
+) -> Vec<(String, u64, SystemTime, bool, bool, usize)> {
+    let chats: Vec<(String, Option<String>)> = scanned
+        .iter()
+        .map(|entry| {
+            // A damaged file is not a session, whatever ID it holds.
+            (
+                entry.stem.clone(),
+                entry
+                    .integrity
+                    .session_id
+                    .clone()
+                    .filter(|_| entry.integrity.valid),
+            )
+        })
+        .collect();
+    let mut entries: Vec<(String, u64, SystemTime, bool, bool, usize)> = scanned
+        .into_iter()
+        .zip(session_names::shown_as_sessions(&chats))
+        .map(|(entry, canonical)| {
+            (
+                entry.stem,
+                entry.size,
+                entry.modified,
+                canonical,
+                entry.integrity.valid,
+                entry.integrity.message_count,
+            )
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        b.3.cmp(&a.3)
+            .then_with(|| b.5.cmp(&a.5))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    entries
+}
+
+fn render_sessions_list(scanned: Vec<ScannedSessionSnapshot>) -> String {
+    if scanned.is_empty() {
+        return "No saved sessions.\n".to_string();
+    }
+    let entries = classify_and_sort_sessions(scanned);
+    let canonical_count = entries.iter().filter(|entry| entry.3).count();
+    let artifact_count = entries.len().saturating_sub(canonical_count);
+    let mut out = String::with_capacity(entries.len().saturating_mul(64) + 64);
+    let _ = writeln!(
+        out,
+        "Saved sessions ({} total; {} canonical; {} artifacts):",
+        entries.len(),
+        canonical_count,
+        artifact_count
+    );
+    for (name, size, _, canonical, valid, messages) in &entries {
+        let kind = if *canonical {
+            "session"
+        } else if *valid {
+            "artifact"
+        } else {
+            "invalid"
+        };
+        let _ = writeln!(
+            out,
+            "  • {} ({} bytes, {} msgs, {})",
+            name, size, messages, kind
+        );
+    }
+    out
+}
+
 /// Handle `hermes sessions [action] [--id ...] [--name ...]`.
 pub async fn handle_cli_sessions(
     options: CliSessionsOptions,
@@ -1183,74 +1255,12 @@ pub async fn handle_cli_sessions(
                 println!("No sessions directory found.");
                 return Ok(());
             }
-            let mut entries: Vec<(String, u64, std::time::SystemTime, bool, bool, usize)> =
-                Vec::new();
-            let mut chats = Vec::new();
-            if let Ok(rd) = read_dir_entries(&sessions_dir).await {
-                for entry in rd {
-                    let path = entry.path();
-                    if path.extension().map(|e| e == "json").unwrap_or(false) {
-                        let stem = path
-                            .file_stem()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned();
-                        let meta = tokio::fs::metadata(&path).await;
-                        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-                        let modified = meta
-                            .and_then(|m| m.modified())
-                            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                        let integrity = inspect_snapshot_integrity(&path);
-                        // A damaged file is not a session, whatever ID it holds.
-                        chats.push((
-                            stem.clone(),
-                            integrity.session_id.filter(|_| integrity.valid),
-                        ));
-                        entries.push((
-                            stem,
-                            size,
-                            modified,
-                            false, // Set below, once every file is known.
-                            integrity.valid,
-                            integrity.message_count,
-                        ));
-                    }
-                }
-            }
-            for (entry, session) in entries
-                .iter_mut()
-                .zip(session_names::shown_as_sessions(&chats))
-            {
-                entry.3 = session;
-            }
-            entries.sort_by(|a, b| {
-                b.3.cmp(&a.3)
-                    .then_with(|| b.5.cmp(&a.5))
-                    .then_with(|| b.2.cmp(&a.2))
-                    .then_with(|| a.0.cmp(&b.0))
-            });
-            if entries.is_empty() {
-                println!("No saved sessions.");
-            } else {
-                let canonical_count = entries.iter().filter(|entry| entry.3).count();
-                let artifact_count = entries.len().saturating_sub(canonical_count);
-                println!(
-                    "Saved sessions ({} total; {} canonical; {} artifacts):",
-                    entries.len(),
-                    canonical_count,
-                    artifact_count
-                );
-                for (name, size, _, canonical, valid, messages) in &entries {
-                    let kind = if *canonical {
-                        "session"
-                    } else if *valid {
-                        "artifact"
-                    } else {
-                        "invalid"
-                    };
-                    println!("  • {} ({} bytes, {} msgs, {})", name, size, messages, kind);
-                }
-            }
+            let scanned = scan_session_snapshots_async(
+                sessions_dir.clone(),
+                Some(snapshot_index_cache_path(&home)),
+            )
+            .await;
+            print!("{}", render_sessions_list(scanned));
         }
         "export" => {
             let export_format = normalize_session_export_format(format.as_deref())?;
@@ -1506,47 +1516,33 @@ pub async fn handle_cli_sessions(
             }
             println!("Session Browser");
             println!("===============\n");
-            let mut entries: Vec<(String, u64, std::time::SystemTime, usize)> = Vec::new();
-            if let Ok(rd) = read_dir_entries(&sessions_dir).await {
-                for entry in rd {
-                    let path = entry.path();
-                    if !path.extension().map(|e| e == "json").unwrap_or(false) {
-                        continue;
-                    }
-                    let stem = path
-                        .file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    let meta = tokio::fs::metadata(&path).await;
-                    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-                    let modified = meta
-                        .as_ref()
-                        .ok()
-                        .and_then(|m| m.modified().ok())
-                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                    let msg_count = tokio::fs::read_to_string(&path)
-                        .await
-                        .ok()
-                        .and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok())
-                        .and_then(|v| {
-                            v.get("messages")
-                                .and_then(|m| m.as_array())
-                                .map(|a| a.len())
-                        })
-                        .unwrap_or(0);
-                    entries.push((stem, size, modified, msg_count));
-                }
-            }
+            let mut entries: Vec<(String, u64, std::time::SystemTime, usize)> =
+                scan_session_snapshots_async(
+                    sessions_dir.clone(),
+                    Some(snapshot_index_cache_path(&home)),
+                )
+                .await
+                .into_iter()
+                .map(|entry| {
+                    (
+                        entry.stem,
+                        entry.size,
+                        entry.modified,
+                        entry.integrity.message_count,
+                    )
+                })
+                .collect();
             entries.sort_by_key(|(_, _, modified, _)| std::cmp::Reverse(*modified));
             if entries.is_empty() {
                 println!("No sessions found.");
             } else {
-                println!(
+                let mut out = String::with_capacity(entries.len().saturating_mul(80) + 160);
+                let _ = writeln!(
+                    out,
                     "{:3} {:30} {:>8} {:>6}  Modified",
                     "#", "Session ID", "Size", "Msgs"
                 );
-                println!("{}", "-".repeat(75));
+                let _ = writeln!(out, "{}", "-".repeat(75));
                 for (idx, (name, size, modified, msgs)) in entries.iter().enumerate() {
                     let age = modified.elapsed().unwrap_or_default();
                     let age_str = if age.as_secs() < 3600 {
@@ -1556,7 +1552,8 @@ pub async fn handle_cli_sessions(
                     } else {
                         format!("{}d ago", age.as_secs() / 86400)
                     };
-                    println!(
+                    let _ = writeln!(
+                        out,
                         "{:3} {:30} {:>6}KB {:>6}  {}",
                         idx + 1,
                         &name[..name.floor_char_boundary(30)],
@@ -1565,7 +1562,11 @@ pub async fn handle_cli_sessions(
                         age_str,
                     );
                 }
-                println!("\nUse `reformed sessions export --id <id>` to view a session.");
+                let _ = writeln!(
+                    out,
+                    "\nUse `reformed sessions export --id <id>` to view a session."
+                );
+                print!("{out}");
             }
         }
         other => {
@@ -2470,6 +2471,14 @@ use openclaw_shell::{clean_openclaw_shell_refs, find_openclaw_shell_refs};
 #[cfg(all(test, any(coverage, feature = "coverage-gen")))]
 #[path = "command_cli_sessions_acp_coverage_gen.rs"]
 mod coverage_gen_commands_command_cli_sessions_acp;
+
+#[cfg(test)]
+#[path = "command_cli_sessions_acp/snapshot_index_tests.rs"]
+mod snapshot_index_tests;
+
+#[cfg(test)]
+#[path = "command_cli_sessions_acp/snapshot_index_cache_tests.rs"]
+mod snapshot_index_cache_tests;
 
 #[cfg(test)]
 mod sessions_default_action_tests {
