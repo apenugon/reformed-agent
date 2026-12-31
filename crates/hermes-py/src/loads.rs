@@ -15,10 +15,15 @@
 //! (`hermes-agent/src/tool_call_args.rs:18-24` and `:73-77`), and
 //! serde_json's parser refuses nesting past 128 levels.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+
 use super::Py;
 
 /// Arrays and objects nested deeper than this are refused.
 pub const MAX_DEPTH: usize = 1_000;
+
+const OBJECT_INDEX_THRESHOLD: usize = 16;
 
 pub fn loads(text: &str) -> Result<Py, String> {
     let mut parser = Parser {
@@ -43,7 +48,7 @@ struct Parser<'a> {
     depth: usize,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
     fn error(&self, what: &str) -> String {
         let before = String::from_utf8_lossy(&self.bytes[..self.pos.min(self.bytes.len())]);
         format!("{what}: char {}", before.chars().count())
@@ -94,6 +99,7 @@ impl Parser<'_> {
     fn object(&mut self) -> Result<Py, String> {
         self.pos += 1;
         let mut pairs: Vec<(String, Py)> = Vec::new();
+        let mut index: Option<HashMap<Cow<'a, str>, usize>> = None;
         self.skip_ws();
         if self.eat("}") {
             return Ok(Py::Dict(pairs));
@@ -103,17 +109,14 @@ impl Parser<'_> {
             if self.bytes.get(self.pos) != Some(&b'"') {
                 return Err(self.error("Expecting property name enclosed in double quotes"));
             }
-            let key = self.string()?;
+            let key = self.string_cow()?;
             self.skip_ws();
             if !self.eat(":") {
                 return Err(self.error("Expecting ':' delimiter"));
             }
             self.skip_ws();
             let value = self.value()?;
-            match pairs.iter_mut().find(|(k, _)| *k == key) {
-                Some(slot) => slot.1 = value,
-                None => pairs.push((key, value)),
-            }
+            insert_object_pair(&mut pairs, &mut index, key, value);
             self.skip_ws();
             if self.eat("}") {
                 return Ok(Py::Dict(pairs));
@@ -197,20 +200,43 @@ impl Parser<'_> {
     }
 
     fn string(&mut self) -> Result<String, String> {
+        self.string_cow().map(Cow::into_owned)
+    }
+
+    fn string_cow(&mut self) -> Result<Cow<'a, str>, String> {
         self.pos += 1;
-        let mut out = String::new();
+        let mut out: Option<String> = None;
+        let mut chunk_start = self.pos;
         loop {
-            let rest = &self.text[self.pos..];
-            let Some(c) = rest.chars().next() else {
+            let Some(offset) = self.bytes[self.pos..]
+                .iter()
+                .position(|&b| b == b'"' || b == b'\\' || b < 0x20)
+            else {
+                self.pos = self.bytes.len();
                 return Err(self.error("Unterminated string starting at"));
             };
-            self.pos += c.len_utf8();
-            match c {
-                '"' => return Ok(out),
-                '\\' => out.push(self.escape()?),
-                c if (c as u32) < 0x20 => return Err(self.error("Invalid control character at")),
-                c => out.push(c),
+            let i = self.pos + offset;
+            let b = self.bytes[i];
+            if b < 0x20 {
+                self.pos = i + 1;
+                return Err(self.error("Invalid control character at"));
             }
+            if b == b'"' {
+                self.pos = i + 1;
+                let tail = &self.text[chunk_start..i];
+                return Ok(match out {
+                    None => Cow::Borrowed(tail),
+                    Some(mut buf) => {
+                        buf.push_str(tail);
+                        Cow::Owned(buf)
+                    }
+                });
+            }
+            let buf = out.get_or_insert_with(String::new);
+            buf.push_str(&self.text[chunk_start..i]);
+            self.pos = i + 1;
+            buf.push(self.escape()?);
+            chunk_start = self.pos;
         }
     }
 
@@ -255,3 +281,37 @@ impl Parser<'_> {
         u32::from_str_radix(digits, 16).map_err(|_| self.error("Invalid \\uXXXX escape"))
     }
 }
+
+fn insert_object_pair<'a>(
+    pairs: &mut Vec<(String, Py)>,
+    index: &mut Option<HashMap<Cow<'a, str>, usize>>,
+    key: Cow<'a, str>,
+    value: Py,
+) {
+    if let Some(map) = index.as_mut() {
+        if let Some(&slot) = map.get(key.as_ref()) {
+            pairs[slot].1 = value;
+        } else {
+            let slot = pairs.len();
+            map.insert(key.clone(), slot);
+            pairs.push((key.into_owned(), value));
+        }
+        return;
+    }
+    if let Some(slot) = pairs.iter_mut().find(|(k, _)| k.as_str() == key.as_ref()) {
+        slot.1 = value;
+        return;
+    }
+    pairs.push((key.into_owned(), value));
+    if pairs.len() == OBJECT_INDEX_THRESHOLD {
+        let mut map = HashMap::with_capacity(OBJECT_INDEX_THRESHOLD * 2);
+        for (slot, (k, _)) in pairs.iter().enumerate() {
+            map.insert(Cow::Owned(k.clone()), slot);
+        }
+        *index = Some(map);
+    }
+}
+
+#[cfg(test)]
+#[path = "loads_tests.rs"]
+mod tests;

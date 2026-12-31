@@ -377,9 +377,13 @@ fn normalize_repo_relative_path(repo_root: &Path, raw: &str) -> Option<String> {
     Some(path.display().to_string())
 }
 
+static MARKER_PATH_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+    Regex::new(r"(?:path|file)=([^\s\],;]+)").expect("valid marker path regex")
+});
+
 fn extract_marker_paths(text: &str) -> Vec<String> {
-    let re = Regex::new(r"(?:path|file)=([^\s\],;]+)").expect("valid marker path regex");
-    re.captures_iter(text)
+    MARKER_PATH_RE
+        .captures_iter(text)
         .filter_map(|caps| caps.get(1).map(|m| m.as_str().to_string()))
         .collect()
 }
@@ -701,6 +705,10 @@ mod swarm_git_tests {
         assert!(fallback.exists());
     }
 }
+
+#[cfg(test)]
+#[path = "swarm_specpatch_studio_marker_tests.rs"]
+mod swarm_marker_path_tests;
 
 #[cfg(all(test, any(coverage, feature = "coverage-gen")))]
 #[path = "swarm_specpatch_studio_coverage_gen.rs"]

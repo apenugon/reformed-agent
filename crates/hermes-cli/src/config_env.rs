@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 // See LICENSE and NOTICE for copyright notices and Reformed Agent attribution.
 
-use hermes_config::GatewayConfig;
+use std::collections::HashMap;
+
+use hermes_config::{GatewayConfig, LlmProviderConfig, PlatformConfig};
 use serde_json::Value;
 
 /// Mirror selected config.yaml values into process environment variables.
@@ -31,80 +33,94 @@ pub fn hydrate_env_from_config(config: &GatewayConfig) -> usize {
     );
 
     for (platform_name, platform_cfg) in &config.platforms {
-        let platform_prefix = normalize_env_component(platform_name);
-        let scoped_prefix = format!("HERMES_PLATFORM_{}", platform_prefix);
+        applied += hydrate_platform_env(platform_name, platform_cfg);
+    }
 
-        let enabled = if platform_cfg.enabled {
-            "true"
-        } else {
-            "false"
-        };
-        applied += set_if_absent_owned(format!("{}_ENABLED", scoped_prefix), enabled.to_string());
-        applied += set_if_absent_owned(format!("{}_ENABLED", platform_prefix), enabled.to_string());
+    applied += hydrate_provider_envs(&config.llm_providers);
 
-        applied += set_dual_if_absent(
-            &platform_prefix,
-            &scoped_prefix,
-            "TOKEN",
-            platform_cfg.token.as_deref(),
-        );
-        applied += set_dual_if_absent(
-            &platform_prefix,
-            &scoped_prefix,
-            "WEBHOOK_URL",
-            platform_cfg.webhook_url.as_deref(),
-        );
-        applied += set_dual_if_absent(
-            &platform_prefix,
-            &scoped_prefix,
-            "HOME_CHANNEL",
-            platform_cfg.home_channel.as_deref(),
-        );
+    applied
+}
 
-        if let Some(require_mention) = platform_cfg.require_mention {
-            let value = if require_mention { "true" } else { "false" }.to_string();
-            applied +=
-                set_if_absent_owned(format!("{}_REQUIRE_MENTION", scoped_prefix), value.clone());
-            applied += set_if_absent_owned(format!("{}_REQUIRE_MENTION", platform_prefix), value);
+fn hydrate_platform_env(platform_name: &str, platform_cfg: &PlatformConfig) -> usize {
+    let mut applied = 0usize;
+    let platform_prefix = normalize_env_component(platform_name);
+    let scoped_prefix = format!("HERMES_PLATFORM_{}", platform_prefix);
+
+    let enabled = if platform_cfg.enabled {
+        "true"
+    } else {
+        "false"
+    };
+    applied += set_if_absent_owned(format!("{}_ENABLED", scoped_prefix), enabled.to_string());
+    applied += set_if_absent_owned(format!("{}_ENABLED", platform_prefix), enabled.to_string());
+
+    for (suffix, value) in [
+        ("TOKEN", platform_cfg.token.as_deref()),
+        ("WEBHOOK_URL", platform_cfg.webhook_url.as_deref()),
+        ("HOME_CHANNEL", platform_cfg.home_channel.as_deref()),
+    ] {
+        applied += set_dual_if_absent(&platform_prefix, &scoped_prefix, suffix, value);
+    }
+
+    if let Some(require_mention) = platform_cfg.require_mention {
+        let value = if require_mention { "true" } else { "false" }.to_string();
+        applied += set_if_absent_owned(format!("{}_REQUIRE_MENTION", scoped_prefix), value.clone());
+        applied += set_if_absent_owned(format!("{}_REQUIRE_MENTION", platform_prefix), value);
+    }
+
+    if !platform_cfg.allowed_users.is_empty() {
+        let value = platform_cfg.allowed_users.join(",");
+        applied += set_if_absent_owned(format!("{}_ALLOWED_USERS", scoped_prefix), value.clone());
+        applied += set_if_absent_owned(format!("{}_ALLOWED_USERS", platform_prefix), value);
+    }
+    if !platform_cfg.admin_users.is_empty() {
+        let value = platform_cfg.admin_users.join(",");
+        applied += set_if_absent_owned(format!("{}_ADMIN_USERS", scoped_prefix), value.clone());
+        applied += set_if_absent_owned(format!("{}_ADMIN_USERS", platform_prefix), value);
+    }
+
+    for (extra_key, extra_val) in &platform_cfg.extra {
+        if let Some(value) = platform_extra_json_to_env_string(extra_key, extra_val) {
+            let key = normalize_env_component(extra_key);
+            applied += set_if_absent_owned(format!("{}_{}", scoped_prefix, key), value.clone());
+            applied += set_if_absent_owned(format!("{}_{}", platform_prefix, key), value);
         }
+    }
 
-        if !platform_cfg.allowed_users.is_empty() {
-            let value = platform_cfg.allowed_users.join(",");
-            applied +=
-                set_if_absent_owned(format!("{}_ALLOWED_USERS", scoped_prefix), value.clone());
-            applied += set_if_absent_owned(format!("{}_ALLOWED_USERS", platform_prefix), value);
-        }
-        if !platform_cfg.admin_users.is_empty() {
-            let value = platform_cfg.admin_users.join(",");
-            applied += set_if_absent_owned(format!("{}_ADMIN_USERS", scoped_prefix), value.clone());
-            applied += set_if_absent_owned(format!("{}_ADMIN_USERS", platform_prefix), value);
-        }
+    applied
+}
 
-        for (extra_key, extra_val) in &platform_cfg.extra {
-            if let Some(value) = platform_extra_json_to_env_string(extra_key, extra_val) {
-                let key = normalize_env_component(extra_key);
-                applied += set_if_absent_owned(format!("{}_{}", scoped_prefix, key), value.clone());
-                applied += set_if_absent_owned(format!("{}_{}", platform_prefix, key), value);
+fn hydrate_provider_envs(providers: &HashMap<String, LlmProviderConfig>) -> usize {
+    let mut applied = 0usize;
+    let mut key_buf = String::new();
+    for (provider_name, provider_cfg) in providers {
+        let fields = [
+            ("_MODEL", provider_cfg.model.as_deref()),
+            ("_BASE_URL", provider_cfg.base_url.as_deref()),
+            ("_API_KEY", provider_cfg.api_key.as_deref()),
+        ];
+        if !fields
+            .iter()
+            .any(|(_, value)| value.is_some_and(|s| !s.is_empty()))
+        {
+            continue;
+        }
+        key_buf.clear();
+        key_buf.push_str("HERMES_PROVIDER_");
+        push_normalized_env_component(&mut key_buf, provider_name);
+        let prefix_len = key_buf.len();
+        for (suffix, value) in fields {
+            let Some(v) = value.filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            key_buf.truncate(prefix_len);
+            key_buf.push_str(suffix);
+            if std::env::var_os(&key_buf).is_none() {
+                std::env::set_var(&key_buf, v);
+                applied += 1;
             }
         }
     }
-
-    for (provider_name, provider_cfg) in &config.llm_providers {
-        let provider_prefix = format!("HERMES_PROVIDER_{}", normalize_env_component(provider_name));
-        applied += set_if_absent_owned(
-            format!("{}_MODEL", provider_prefix),
-            provider_cfg.model.clone().unwrap_or_default(),
-        );
-        applied += set_if_absent_owned(
-            format!("{}_BASE_URL", provider_prefix),
-            provider_cfg.base_url.clone().unwrap_or_default(),
-        );
-        applied += set_if_absent_owned(
-            format!("{}_API_KEY", provider_prefix),
-            provider_cfg.api_key.clone().unwrap_or_default(),
-        );
-    }
-
     applied
 }
 
@@ -141,16 +157,21 @@ fn set_if_absent_owned<K: Into<String>>(key: K, value: String) -> usize {
     1
 }
 
-fn normalize_env_component(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
+fn push_normalized_env_component(out: &mut String, raw: &str) {
+    let trimmed = raw.trim_matches(|ch: char| !ch.is_ascii_alphanumeric());
+    for ch in trimmed.chars() {
         if ch.is_ascii_alphanumeric() {
             out.push(ch.to_ascii_uppercase());
         } else {
             out.push('_');
         }
     }
-    out.trim_matches('_').to_string()
+}
+
+fn normalize_env_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    push_normalized_env_component(&mut out, raw);
+    out
 }
 
 fn scalarish_json_to_string(value: &Value) -> Option<String> {
@@ -191,18 +212,22 @@ fn platform_extra_json_to_env_string(key: &str, value: &Value) -> Option<String>
 }
 
 #[cfg(test)]
+#[path = "config_env_provider_tests.rs"]
+mod provider_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_env_lock;
     use hermes_config::{GatewayConfig, PlatformConfig};
     use std::collections::HashMap;
 
-    struct EnvGuard {
+    pub(super) struct EnvGuard {
         pairs: Vec<(String, Option<std::ffi::OsString>)>,
     }
 
     impl EnvGuard {
-        fn capture(keys: &[&str]) -> Self {
+        pub(super) fn capture(keys: &[&str]) -> Self {
             let pairs = keys
                 .iter()
                 .map(|k| (k.to_string(), std::env::var_os(k)))
@@ -228,6 +253,7 @@ mod tests {
         let _guard = EnvGuard::capture(&[
             "HERMES_MODEL",
             "HERMES_MAX_TURNS",
+            "HERMES_ALLOW_PRIVATE_URLS",
             "HERMES_PREFILL_MESSAGES_FILE",
             "DISCORD_ALLOWED_USERS",
             "HERMES_PLATFORM_DISCORD_ALLOWED_USERS",
@@ -326,7 +352,11 @@ mod tests {
     #[test]
     fn hydrate_env_sets_prefill_from_legacy_agent_key() {
         let _lock = test_env_lock::lock();
-        let _guard = EnvGuard::capture(&["HERMES_PREFILL_MESSAGES_FILE"]);
+        let _guard = EnvGuard::capture(&[
+            "HERMES_PREFILL_MESSAGES_FILE",
+            "HERMES_MAX_TURNS",
+            "HERMES_ALLOW_PRIVATE_URLS",
+        ]);
         std::env::remove_var("HERMES_PREFILL_MESSAGES_FILE");
 
         let mut cfg = GatewayConfig::default();
@@ -345,6 +375,8 @@ mod tests {
         let _lock = test_env_lock::lock();
         let _guard = EnvGuard::capture(&[
             "HERMES_MODEL",
+            "HERMES_MAX_TURNS",
+            "HERMES_ALLOW_PRIVATE_URLS",
             "HERMES_PREFILL_MESSAGES_FILE",
             "DISCORD_ALLOWED_USERS",
             "DISCORD_IGNORED_CHANNELS",
@@ -392,13 +424,17 @@ mod tests {
     #[test]
     fn hydrate_env_covers_private_urls_require_mention_admins_and_extra_conversions() {
         let _lock = test_env_lock::lock();
-        let _env = EnvGuard::capture(&[
+        let keys = [
             "HERMES_ALLOW_PRIVATE_URLS",
             "HERMES_PLATFORM_SLACK_REQUIRE_MENTION",
             "SLACK_REQUIRE_MENTION",
             "HERMES_PLATFORM_SLACK_ADMIN_USERS",
             "SLACK_ADMIN_USERS",
-        ]);
+        ];
+        let _env = EnvGuard::capture(&keys);
+        for key in keys {
+            std::env::remove_var(key);
+        }
         let mut cfg = GatewayConfig::default();
         cfg.security.allow_private_urls = true;
         let slack = PlatformConfig {

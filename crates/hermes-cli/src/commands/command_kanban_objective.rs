@@ -1222,6 +1222,23 @@ fn collect_graph_candidate_files(
     Ok(())
 }
 
+static SEMANTIC_JS_IMPORT_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+    Regex::new(r#"(?m)from\s+["']([^"']+)["']"#).expect("valid import regex")
+});
+static SEMANTIC_JS_REQUIRE_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+    Regex::new(r#"(?m)require\(\s*["']([^"']+)["']\s*\)"#).expect("valid require regex")
+});
+
+fn extract_js_ts_semantic_refs(content: &str, refs: &mut Vec<String>) {
+    for re in [&*SEMANTIC_JS_IMPORT_RE, &*SEMANTIC_JS_REQUIRE_RE] {
+        for caps in re.captures_iter(content) {
+            if let Some(m) = caps.get(1) {
+                refs.push(m.as_str().trim().to_string());
+            }
+        }
+    }
+}
+
 fn extract_semantic_refs_for_file(ext: &str, content: &str) -> Vec<String> {
     let mut refs = Vec::new();
     match ext {
@@ -1260,21 +1277,7 @@ fn extract_semantic_refs_for_file(ext: &str, content: &str) -> Vec<String> {
                 }
             }
         }
-        "ts" | "tsx" | "js" | "jsx" => {
-            let re = Regex::new(r#"(?m)from\s+["']([^"']+)["']"#).expect("valid import regex");
-            for caps in re.captures_iter(content) {
-                if let Some(m) = caps.get(1) {
-                    refs.push(m.as_str().trim().to_string());
-                }
-            }
-            let re_req = Regex::new(r#"(?m)require\(\s*["']([^"']+)["']\s*\)"#)
-                .expect("valid require regex");
-            for caps in re_req.captures_iter(content) {
-                if let Some(m) = caps.get(1) {
-                    refs.push(m.as_str().trim().to_string());
-                }
-            }
-        }
+        "ts" | "tsx" | "js" | "jsx" => extract_js_ts_semantic_refs(content, &mut refs),
         _ => {}
     }
     refs
@@ -1466,6 +1469,10 @@ async fn contextlattice_embedding_diagnostics_lines_with_client<E: std::fmt::Dis
 }
 
 include!("command_kanban_objective/graph_objective.rs");
+
+#[cfg(test)]
+#[path = "command_kanban_objective/semantic_refs_tests.rs"]
+mod semantic_refs_tests;
 
 #[cfg(all(test, any(coverage, feature = "coverage-gen")))]
 #[path = "command_kanban_objective_coverage_gen.rs"]
