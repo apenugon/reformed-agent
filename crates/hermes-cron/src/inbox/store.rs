@@ -7,7 +7,7 @@ use std::path::Path;
 
 use jiff::Timestamp;
 use rusqlite::{
-    params, Connection, OptionalExtension, Transaction, TransactionBehavior::Immediate,
+    params, Connection, OptionalExtension, Transaction, TransactionBehavior::Immediate, MAIN_DB,
 };
 use uuid::Uuid;
 
@@ -36,7 +36,19 @@ const SQL_INIT: &str = "CREATE TABLE IF NOT EXISTS cron_inbox (
     UNIQUE(profile_id, owner_key, job_id, run_id)
 );
 CREATE INDEX IF NOT EXISTS idx_cron_inbox_owner_seq
-    ON cron_inbox(profile_id, owner_key, seq DESC);";
+    ON cron_inbox(profile_id, owner_key, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_cron_inbox_profile_bytes
+    ON cron_inbox(profile_id, owner_key, payload_bytes);
+CREATE INDEX IF NOT EXISTS idx_cron_inbox_unread
+    ON cron_inbox(profile_id, owner_key) WHERE status = 'published' AND unread = 1;
+CREATE INDEX IF NOT EXISTS idx_cron_inbox_pending
+    ON cron_inbox(profile_id, owner_key, seq) WHERE status = 'pending';";
+
+const EXPECTED_SCHEMA_OBJECTS: i64 = 5;
+const SQL_SCHEMA_CURRENT: &str = "SELECT COUNT(*) FROM sqlite_master \
+    WHERE (type = 'table' AND name = 'cron_inbox') OR (type = 'index' AND tbl_name = 'cron_inbox' \
+    AND name IN ('idx_cron_inbox_owner_seq', 'idx_cron_inbox_profile_bytes', \
+    'idx_cron_inbox_unread', 'idx_cron_inbox_pending'))";
 
 const SQL_COMMIT_PUBLISHED: &str = "UPDATE cron_inbox SET status = 'published'
     WHERE profile_id = ?1 AND owner_key = ?2 AND job_id = ?3 AND run_id = ?4";
@@ -147,12 +159,19 @@ impl CronInboxStore {
 
     fn init(mut conn: Connection, limits: InboxLimits) -> Result<Self, InboxError> {
         conn.pragma_update(None, "busy_timeout", 5_000_i64)?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
         retry_sqlite_busy(|| {
-            conn.pragma_update(None, "journal_mode", "WAL")?;
-            conn.pragma_update(None, "synchronous", "FULL")?;
-            let tx = conn.transaction_with_behavior(Immediate)?;
-            tx.execute_batch(SQL_INIT)?;
-            tx.commit()
+            let mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+            if !mode.eq_ignore_ascii_case("wal") && !conn.is_readonly(MAIN_DB)? {
+                conn.pragma_update(None, "journal_mode", "WAL")?;
+            }
+            let found: i64 = conn.query_row(SQL_SCHEMA_CURRENT, [], |r| r.get(0))?;
+            if found != EXPECTED_SCHEMA_OBJECTS {
+                let tx = conn.transaction_with_behavior(Immediate)?;
+                tx.execute_batch(SQL_INIT)?;
+                tx.commit()?;
+            }
+            Ok(())
         })?;
         Ok(Self { conn, limits })
     }
@@ -251,16 +270,15 @@ impl CronInboxStore {
         payload_bytes: usize,
     ) -> Result<(), InboxError> {
         let owner_args = params![scope.profile_id(), scope.owner_key()];
+        let mut usage_stmt = tx.prepare_cached(SQL_OWNER_USAGE)?;
         loop {
-            let (owner_rows, owner_bytes) =
-                tx.query_row(SQL_OWNER_USAGE, owner_args, read_usage)?;
+            let (owner_rows, owner_bytes) = usage_stmt.query_row(owner_args, read_usage)?;
             let fits_rows = (owner_rows as usize) < limits.max_rows_per_owner;
             let fits_bytes = (owner_bytes as usize) + payload_bytes <= limits.max_bytes_per_owner;
             if fits_rows && fits_bytes {
                 return Ok(());
             }
-            let deleted = tx.execute(SQL_DELETE_OLDEST_OWNER, owner_args)?;
-            if deleted == 0 {
+            if tx.execute(SQL_DELETE_OLDEST_OWNER, owner_args)? == 0 {
                 return Err(InboxError::ProfileQuotaExceeded);
             }
         }
@@ -272,8 +290,8 @@ impl CronInboxStore {
         scope: &InboxOwnerScope,
         payload_bytes: usize,
     ) -> Result<(), InboxError> {
-        let args = params![scope.profile_id()];
-        let (prof_rows, prof_bytes) = tx.query_row(SQL_PROFILE_USAGE, args, read_usage)?;
+        let mut stmt = tx.prepare_cached(SQL_PROFILE_USAGE)?;
+        let (prof_rows, prof_bytes) = stmt.query_row(params![scope.profile_id()], read_usage)?;
         if (prof_rows as usize) + 1 > limits.max_rows_per_profile
             || (prof_bytes as usize) + payload_bytes > limits.max_bytes_per_profile
         {
@@ -317,7 +335,7 @@ impl CronInboxStore {
         &self,
         scope: &InboxOwnerScope,
     ) -> Result<Vec<InboxItem>, InboxError> {
-        let mut stmt = self.conn.prepare(SQL_PENDING_BY_OWNER)?;
+        let mut stmt = self.conn.prepare_cached(SQL_PENDING_BY_OWNER)?;
         let args = params![scope.profile_id(), scope.owner_key()];
         let rows = stmt.query_map(args, row_to_item)?;
         collect_items(rows)
@@ -331,7 +349,7 @@ impl CronInboxStore {
         profile_id: &str,
     ) -> Result<Vec<Result<String, InboxError>>, InboxError> {
         let profile = super::validate_segment("profile_id", profile_id)?;
-        let mut stmt = self.conn.prepare(SQL_PENDING_OWNERS_BY_PROFILE)?;
+        let mut stmt = self.conn.prepare_cached(SQL_PENDING_OWNERS_BY_PROFILE)?;
         let mut rows = stmt.query(params![profile])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
@@ -353,8 +371,8 @@ impl CronInboxStore {
 
     /// Count unread items strictly for `scope`.
     pub fn unread_count_for_owner(&self, scope: &InboxOwnerScope) -> Result<usize, InboxError> {
-        let args = params![scope.profile_id(), scope.owner_key()];
-        let count: i64 = self.conn.query_row(SQL_UNREAD_COUNT, args, |r| r.get(0))?;
+        let mut stmt = self.conn.prepare_cached(SQL_UNREAD_COUNT)?;
+        let count: i64 = stmt.query_row([scope.profile_id(), scope.owner_key()], |r| r.get(0))?;
         Ok(count as usize)
     }
 
@@ -444,7 +462,7 @@ impl CronInboxStore {
         before_seq: Option<i64>,
         fetch_limit: i64,
     ) -> Result<Vec<InboxItem>, InboxError> {
-        let mut stmt = self.conn.prepare(SQL_PAGE_ROWS)?;
+        let mut stmt = self.conn.prepare_cached(SQL_PAGE_ROWS)?;
         let args = params![
             scope.profile_id(),
             scope.owner_key(),
