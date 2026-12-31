@@ -544,6 +544,10 @@ impl MemoryProviderPlugin for ContextLatticeMemoryPlugin {
         "contextlattice"
     }
 
+    fn consumes_messages(&self) -> bool {
+        false
+    }
+
     fn is_available(&self) -> bool {
         std::env::var("HERMES_ENABLE_CONTEXTLATTICE")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))

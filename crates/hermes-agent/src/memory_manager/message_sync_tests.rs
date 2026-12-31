@@ -172,13 +172,25 @@ impl MemoryProviderPlugin for ConfigurableProvider {
     }
 }
 
-struct DefaultSyncTurnProvider {
-    turns: Arc<Mutex<Vec<(String, String, String)>>>,
-}
+struct DefaultSyncTurnProvider;
 
 impl MemoryProviderPlugin for DefaultSyncTurnProvider {
     fn name(&self) -> &str {
+        "default-custom"
+    }
+}
+
+struct OptOutSyncTurnProvider {
+    turns: Arc<Mutex<Vec<(String, String, String)>>>,
+}
+
+impl MemoryProviderPlugin for OptOutSyncTurnProvider {
+    fn name(&self) -> &str {
         "builtin"
+    }
+
+    fn consumes_messages(&self) -> bool {
+        false
     }
 
     fn sync_turn(&self, user_content: &str, assistant_content: &str, session_id: &str) {
@@ -325,6 +337,7 @@ fn build_rich_test_messages() -> Vec<Message> {
 }
 
 fn read_http_request(stream: &mut TcpStream) -> String {
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
@@ -421,7 +434,7 @@ fn bundled_plugins_declare_exact_message_consumption() {
         Box::new(Mem0MemoryPlugin::new()),
         Box::new(RetainDbMemoryPlugin::new()),
         Box::new(ContextLatticeMemoryPlugin::new()),
-        Box::new(DefaultSyncTurnProvider {
+        Box::new(OptOutSyncTurnProvider {
             turns: Arc::new(Mutex::new(Vec::new())),
         }),
     ];
@@ -432,6 +445,12 @@ fn bundled_plugins_declare_exact_message_consumption() {
         assert!(!provider.consumes_session_end_messages(), "{name}");
         assert!(!provider.consumes_pre_compress_messages(), "{name}");
     }
+
+    let default_custom = DefaultSyncTurnProvider;
+    assert!(default_custom.consumes_messages());
+    assert!(default_custom.consumes_turn_messages());
+    assert!(default_custom.consumes_session_end_messages());
+    assert!(default_custom.consumes_pre_compress_messages());
 
     let (all_consumer, _) = ConfigurableProvider::new("all", ConsumptionMode::AllViaDefault);
     assert!(all_consumer.consumes_messages());
@@ -464,7 +483,7 @@ async fn non_consuming_providers_receive_redacted_text_and_empty_messages() {
     );
 
     let mut mm = MemoryManager::new();
-    mm.add_provider(Arc::new(DefaultSyncTurnProvider {
+    mm.add_provider(Arc::new(OptOutSyncTurnProvider {
         turns: Arc::clone(&default_turns),
     }));
     mm.add_provider(hook_provider);
@@ -602,8 +621,37 @@ fn serialize_and_redact_messages_matches_full_value_redaction_for_every_field() 
     assert_redacted(&redact_memory_value(&adversarial).to_string());
 }
 
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl EnvVarGuard {
+    fn remove(key: &'static str) -> Self {
+        let prev = std::env::var_os(key);
+        std::env::remove_var(key);
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        if let Some(prev) = &self.prev {
+            std::env::set_var(self.key, prev);
+        } else {
+            std::env::remove_var(self.key);
+        }
+    }
+}
+
 #[test]
 fn openviking_receives_redacted_messages_through_memory_manager() {
+    let _env_guard = crate::memory_plugins::TEST_ENV_LOCK
+        .lock()
+        .expect("env lock");
+    let _endpoint_guard = EnvVarGuard::remove("OPENVIKING_ENDPOINT");
+    let _drain_guard = EnvVarGuard::remove("OPENVIKING_SESSION_DRAIN_TIMEOUT_MS");
+
     let (endpoint, requests, stop) = spawn_mock_openviking_server();
     let home = tempfile::tempdir().expect("tempdir");
     std::fs::write(
@@ -614,17 +662,7 @@ fn openviking_receives_redacted_messages_through_memory_manager() {
 
     let mut mm = MemoryManager::new();
     mm.add_provider(Arc::new(OpenVikingMemoryPlugin::new()));
-    {
-        let _env_guard = crate::memory_plugins::TEST_ENV_LOCK
-            .lock()
-            .expect("env lock");
-        let orig_endpoint = std::env::var_os("OPENVIKING_ENDPOINT");
-        std::env::remove_var("OPENVIKING_ENDPOINT");
-        mm.initialize_all("ov-sess", home.path().to_str().expect("utf8 path"));
-        if let Some(prev) = orig_endpoint {
-            std::env::set_var("OPENVIKING_ENDPOINT", prev);
-        }
-    }
+    mm.initialize_all("ov-sess", home.path().to_str().expect("utf8 path"));
 
     let msgs = vec![
         Message::user(format!("run with api_key={FAKE_SECRET}")),
@@ -668,7 +706,10 @@ fn openviking_receives_redacted_messages_through_memory_manager() {
         .iter()
         .find(|req| req.contains("/api/v1/sessions/ov-sess/messages/batch"))
         .expect("OpenViking should upload structured messages batch");
-    assert!(batch_req.contains("call_ov_1"));
+    assert!(
+        batch_req.contains("call_ov_1"),
+        "expected tool call id in batch request, got: {batch_req}"
+    );
     assert_redacted(batch_req);
     assert!(
         seen.iter()

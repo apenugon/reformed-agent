@@ -1092,6 +1092,10 @@ impl MemoryProviderPlugin for HonchoMemoryPlugin {
         "honcho"
     }
 
+    fn consumes_messages(&self) -> bool {
+        false
+    }
+
     fn backup_paths(&self) -> Vec<std::path::PathBuf> {
         crate::account_files::in_each_home(".honcho")
     }

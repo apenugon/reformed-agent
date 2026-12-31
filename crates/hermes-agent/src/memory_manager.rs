@@ -90,14 +90,15 @@ pub trait MemoryProviderPlugin: Send + Sync {
     /// Whether this provider reads the structured `messages` slice passed to
     /// transcript hooks by default.
     ///
-    /// Defaults to `false` so `MemoryManager` skips serializing and redacting
-    /// full conversation histories when no active provider inspects them.
-    /// Override this to opt into `messages` across all hooks, or override a
-    /// hook-specific predicate (`consumes_turn_messages`,
-    /// `consumes_session_end_messages`, `consumes_pre_compress_messages`) for
-    /// narrower delivery.
+    /// Defaults to `true` so custom providers receive redacted transcripts
+    /// without extra wiring. Providers that ignore `messages` can return
+    /// `false` (or override a hook-specific predicate:
+    /// `consumes_turn_messages`, `consumes_session_end_messages`,
+    /// `consumes_pre_compress_messages`) so `MemoryManager` skips serializing
+    /// and redacting full conversation histories when no active provider
+    /// inspects them.
     fn consumes_messages(&self) -> bool {
-        false
+        true
     }
 
     /// Whether `sync_turn_with_messages` reads its `messages` slice.

@@ -358,6 +358,10 @@ impl MemoryProviderPlugin for ByteRoverPlugin {
         });
     }
 
+    fn consumes_messages(&self) -> bool {
+        false
+    }
+
     fn consumes_pre_compress_messages(&self) -> bool {
         true
     }

@@ -710,6 +710,10 @@ impl MemoryProviderPlugin for SupermemoryMemoryPlugin {
         *self.turn_count.lock_or_recover() = turn_number;
     }
 
+    fn consumes_messages(&self) -> bool {
+        false
+    }
+
     fn consumes_session_end_messages(&self) -> bool {
         true
     }

@@ -123,10 +123,6 @@ async fn session_end_flush_does_not_send_a_stale_legacy_transcript() {
             "test-legacy-flush"
         }
 
-        fn consumes_session_end_messages(&self) -> bool {
-            true
-        }
-
         fn on_session_end(&self, messages: &[Value]) {
             self.0.lock().unwrap().extend_from_slice(messages);
         }
@@ -169,10 +165,6 @@ async fn session_end_flush_waits_for_every_queued_job() {
     impl crate::memory_manager::MemoryProviderPlugin for PairedHook {
         fn name(&self) -> &str {
             "test-paired-flush"
-        }
-
-        fn consumes_session_end_messages(&self) -> bool {
-            true
         }
 
         fn prepare_session_end(
