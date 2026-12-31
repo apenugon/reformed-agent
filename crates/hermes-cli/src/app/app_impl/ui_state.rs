@@ -135,6 +135,7 @@ impl App {
     /// Prepare outbound user text, consuming any queued image hint. The picture of an
     /// `/image <file> <question>` message replaces that hint.
     pub fn prepare_user_message(&mut self, raw: &str) -> String {
+        self.sync_mcp_tool_snapshot();
         let queued = self
             .pending_image_hint
             .take()
@@ -151,6 +152,7 @@ impl App {
 
     /// Drain any queued skin/theme change request.
     pub fn take_pending_theme_change(&mut self) -> Option<String> {
+        self.sync_mcp_tool_snapshot();
         self.pending_theme.take()
     }
 

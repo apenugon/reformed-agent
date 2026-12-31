@@ -380,7 +380,10 @@ async fn dispatch_slash_command(
         "/learn" => handle_learn_command(app, args),
         "/pet" => handle_pet_command(app, args),
         "/skills" => handle_skills_command(app, args).await,
-        "/tools" => handle_tools_command(app, args),
+        "/tools" => {
+            app.ensure_mcp_connected_for_command().await;
+            handle_tools_command(app, args)
+        }
         "/toolcards" => handle_toolcards_command(app, args),
         "/toolsets" => handle_toolsets_command(app),
         "/bundles" => handle_bundles_command(app),
@@ -388,7 +391,16 @@ async fn dispatch_slash_command(
         "/memory" => handle_memory_command(app, args),
         "/disk-cleanup" => handle_disk_cleanup_command(app, args),
         "/mcp" => handle_mcp_command(app),
-        "/reload" => handle_reload_command(app, args),
+        "/reload" => {
+            if args.is_empty()
+                || args
+                    .first()
+                    .is_some_and(|sub| sub.eq_ignore_ascii_case("mcp"))
+            {
+                app.ensure_mcp_connected_for_command().await;
+            }
+            handle_reload_command(app, args)
+        }
         "/cron" => handle_cron_command(app).await,
         "/blueprint" => handle_blueprint_command(app, args).await,
         "/suggestions" => handle_suggestions_command(app, args).await,

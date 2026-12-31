@@ -8,6 +8,14 @@ impl App {
     /// registry with the configured tools, constructs an LLM provider,
     /// and initializes the agent loop.
     pub async fn new(cli: Cli) -> Result<Self, AgentError> {
+        Self::new_with_mcp_mode(cli, McpStartupMode::Eager).await
+    }
+
+    /// Create a new `App` with explicit startup MCP discovery behavior.
+    pub async fn new_with_mcp_mode(
+        cli: Cli,
+        mcp_startup: McpStartupMode,
+    ) -> Result<Self, AgentError> {
         let state_root = state_dir(cli.config_dir.as_deref().map(std::path::Path::new));
         let config = load_config(cli.config_dir.as_deref())
             .map_err(|e| AgentError::Config(e.to_string()))?;
@@ -67,7 +75,18 @@ impl App {
         let kanban_binding = crate::kanban::KanbanWorkerBinding::from_env();
         crate::kanban::register_kanban_tools(&tool_registry, &config, kanban_binding.clone());
         wire_stdio_clarify_backend(&tool_registry);
-        connect_configured_mcp_servers(&config, &state_root, &tool_registry).await;
+        let mcp_discovery = match mcp_startup {
+            McpStartupMode::Eager => {
+                connect_configured_mcp_servers(&config, &state_root, &tool_registry).await;
+                None
+            }
+            McpStartupMode::OnDemand => {
+                start_configured_mcp_servers(&config, &state_root, &tool_registry, false)
+            }
+            McpStartupMode::Background => {
+                start_configured_mcp_servers(&config, &state_root, &tool_registry, true)
+            }
+        };
         let cron_data_dir = state_root.join("cron");
         tokio::fs::create_dir_all(&cron_data_dir)
             .await
@@ -167,12 +186,54 @@ impl App {
             quorum_armed_once: false,
             pet_settings: load_pet_settings(),
             tool_snapshot_sync_error: None,
+            mcp_discovery,
+            mcp_applied_epoch: 0,
             #[cfg(test)]
             fail_model_rebuild_for: None,
         };
         app.ensure_session_stub_snapshot();
         app.push_revoked_skill_warnings();
         Ok(app)
+    }
+
+    /// Synchronize `tool_schemas` and `agent` if background MCP discovery has
+    /// registered additional tools since the last snapshot.
+    pub(crate) fn sync_mcp_tool_snapshot(&mut self) {
+        let Some(discovery) = &self.mcp_discovery else {
+            return;
+        };
+        if self.tool_snapshot_sync_error.is_some() {
+            return;
+        }
+        let epoch = discovery.tools_epoch();
+        if epoch == self.mcp_applied_epoch {
+            return;
+        }
+        let refresh = self.refresh_agent_tool_snapshot();
+        if refresh.rebuild_error.is_none() {
+            self.mcp_applied_epoch = epoch;
+        }
+    }
+
+    /// Ensure any deferred or in-flight startup MCP discovery has finished
+    /// (or stopped on user interrupt) and synchronize `tool_schemas` and `agent`.
+    pub async fn ensure_mcp_connected(&mut self) {
+        let Some(discovery) = self.mcp_discovery.clone() else {
+            return;
+        };
+        discovery
+            .wait_until_ready_or_interrupted(&self.interrupt_controller)
+            .await;
+        self.sync_mcp_tool_snapshot();
+    }
+
+    /// Ensure startup MCP discovery is connected before a slash command that
+    /// inspects or refreshes tools (`/tools`, `/reload`).
+    pub(crate) async fn ensure_mcp_connected_for_command(&mut self) {
+        if !self.preserve_interrupt_on_next_run {
+            self.interrupt_controller.clear_interrupt();
+        }
+        self.ensure_mcp_connected().await;
     }
 
     pub(crate) fn push_revoked_skill_warnings(&mut self) {

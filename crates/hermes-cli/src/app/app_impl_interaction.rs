@@ -744,6 +744,9 @@ impl App {
         // `/init` and skills sent as a query follow the same tool setting as a plain query.
         let include_tools = include_tools
             && hermes_app_runtime::query_mode_tools_enabled(self.stream_handle.is_none(), false);
+        if include_tools {
+            self.ensure_mcp_connected().await;
+        }
         self.check_tool_snapshot_sync(include_tools)?;
         self.agent.set_session_spent_usd(self.session_cost_usd);
         let result = self
@@ -800,6 +803,13 @@ impl App {
             self.interrupt_controller.clear_interrupt();
         }
         let run_started_at = Instant::now();
+        if hermes_app_runtime::query_mode_tools_enabled(self.stream_handle.is_none(), false) {
+            self.ensure_mcp_connected().await;
+            if let Err(err) = self.interrupt_controller.check_interrupt() {
+                let _ = self.handle_agent_interrupted_error(run_started_at, &err);
+                return Ok(());
+            }
+        }
         self.maybe_autopin_contextlattice_topic_from_objective();
         Self::emit_phase_event(
             &self.stream_handle_shared,

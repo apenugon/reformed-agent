@@ -284,12 +284,22 @@ fn hold_interactive_snapshots(cli: &Cli) -> Result<std::fs::File, AgentError> {
     SessionPersistence::new(home).lock_snapshots(false)
 }
 
+/// Build an interactive `App` whose MCP servers connect in the background so
+/// startup does not stall the terminal on slow or unreachable servers.
+async fn build_interactive_app(cli: Cli) -> Result<App, AgentError> {
+    App::new_with_mcp_mode(
+        cli,
+        hermes_cli::runtime_tool_wiring::McpStartupMode::Background,
+    )
+    .await
+}
+
 /// Run the interactive REPL (default command).
 async fn run_interactive(cli: Cli) -> Result<(), AgentError> {
     require_interactive_tty()?;
     let _snapshots = hold_interactive_snapshots(&cli)?;
     let _session_lock = InteractiveSessionLockGuard::acquire(&cli)?;
-    let app = App::new(cli).await?;
+    let app = build_interactive_app(cli).await?;
     hermes_cli::tui::run(app).await
 }
 
@@ -332,7 +342,7 @@ async fn run_resume(cli: Cli, requested_session_id: Option<String>) -> Result<()
     let payload = match load_resume_payload(&cli, requested) {
         Ok(payload) => payload,
         Err(err) if should_resume_fallback_to_fresh(requested, &err) => {
-            let mut app = App::new(cli).await?;
+            let mut app = build_interactive_app(cli).await?;
             app.push_ui_assistant(
                 "No saved sessions found yet. Started a fresh session; future turns will autosave for `resume`.",
             );
@@ -340,7 +350,7 @@ async fn run_resume(cli: Cli, requested_session_id: Option<String>) -> Result<()
         }
         Err(err) => return Err(err),
     };
-    let mut app = App::new(cli).await?;
+    let mut app = build_interactive_app(cli).await?;
 
     continue_resumed_chat(&mut app, payload, personality_chosen)?;
 
@@ -1033,6 +1043,34 @@ mod interactive_resume_cov_tests {
         );
         assert!(!started.exists());
         assert_eq!(std::fs::read_to_string(source).unwrap(), chat);
+    }
+
+    #[tokio::test]
+    async fn build_interactive_app_does_not_block_on_hanging_mcp_server() {
+        if !crate::isolated_test_profile::enter(
+            "interactive_resume_cov_tests::build_interactive_app_does_not_block_on_hanging_mcp_server",
+        ) {
+            return;
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let home = hermes_config::hermes_home();
+        std::fs::write(
+            home.join("config.yaml"),
+            format!(
+                "sessions:\n  auto_prune: false\nmcp_servers:\n  - name: hanging\n    url: \"http://{addr}/mcp\"\n"
+            ),
+        )
+        .unwrap();
+        let cli = cli_with_dir(&home);
+        let started = std::time::Instant::now();
+        let app = build_interactive_app(cli).await.unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "interactive startup must not wait on hanging MCP server"
+        );
+        drop(app);
+        drop(listener);
     }
 
     #[test]

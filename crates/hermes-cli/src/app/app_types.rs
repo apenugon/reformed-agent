@@ -324,6 +324,10 @@ pub struct App {
 
     /// Last tool-snapshot rebuild failure; turns fail closed until a rebuild succeeds.
     tool_snapshot_sync_error: Option<String>,
+    /// Deferred or background startup MCP discovery handle for this session.
+    mcp_discovery: Option<McpStartupHandle>,
+    /// Last MCP discovery tool epoch synced into `tool_schemas` and `agent`.
+    mcp_applied_epoch: u64,
 
     /// Test-only hook for proving model-switch rollback on rebuild failure.
     #[cfg(test)]
@@ -410,6 +414,8 @@ impl Clone for App {
             quorum_armed_once: self.quorum_armed_once,
             pet_settings: self.pet_settings.clone(),
             tool_snapshot_sync_error: self.tool_snapshot_sync_error.clone(),
+            mcp_discovery: self.mcp_discovery.clone(),
+            mcp_applied_epoch: self.mcp_applied_epoch,
             #[cfg(test)]
             fail_model_rebuild_for: self.fail_model_rebuild_for.clone(),
         }

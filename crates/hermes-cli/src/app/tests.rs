@@ -169,6 +169,8 @@ mod tests {
             quorum_armed_once: false,
             pet_settings: PetSettings::default(),
             tool_snapshot_sync_error: None,
+            mcp_discovery: None,
+            mcp_applied_epoch: 0,
             fail_model_rebuild_for: None,
         }
     }

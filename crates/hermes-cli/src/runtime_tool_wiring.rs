@@ -3,9 +3,11 @@
 
 //! Runtime wiring helpers for swapping signal backends to live implementations.
 
+use std::collections::HashSet;
 use std::io::IsTerminal;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -357,29 +359,145 @@ pub(crate) fn session_mcp_server_configs(
     configs
 }
 
-/// Connect the MCP servers configured in config.yaml and register their tools
-/// in `tool_registry`, as ACP does for the servers its client supplies.
+/// Controls when configured MCP servers connect for an [`crate::App`] session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpStartupMode {
+    /// Connect configured MCP servers before returning from construction.
+    Eager,
+    /// Defer connecting configured MCP servers until a command or agent turn
+    /// needs MCP tools (`/tools`, `/reload`, or LLM inference).
+    OnDemand,
+    /// Connect configured MCP servers in a background task during startup so
+    /// interactive boot does not block on slow or unreachable servers.
+    Background,
+}
+
+struct McpPendingDiscovery {
+    tool_registry: Arc<ToolRegistry>,
+    servers: Vec<(String, McpServerConfig)>,
+    timeout: Duration,
+    done_tx: tokio::sync::watch::Sender<bool>,
+}
+
+struct McpStartupState {
+    pending: Option<McpPendingDiscovery>,
+    abort_handle: Option<tokio::task::AbortHandle>,
+}
+
+struct McpStartupInner {
+    state: StdMutex<McpStartupState>,
+    done_rx: tokio::sync::watch::Receiver<bool>,
+    tools_epoch: Arc<AtomicU64>,
+}
+
+impl Drop for McpStartupInner {
+    fn drop(&mut self) {
+        if let Ok(state) = self.state.get_mut() {
+            if let Some(handle) = state.abort_handle.take() {
+                handle.abort();
+            }
+        }
+    }
+}
+
+/// Shared handle to deferred or background MCP discovery for an `App` session.
 ///
-/// Servers that fail or time out are logged and skipped. Each registered tool
-/// holds its own client, so connections last as long as `tool_registry`.
-pub async fn connect_configured_mcp_servers(
+/// Cloning shares the same discovery task so cloning `App` never starts
+/// duplicate connections. Dropping the last handle aborts any in-flight
+/// discovery task immediately so early exit never hangs or leaks stdio children.
+#[derive(Clone)]
+pub(crate) struct McpStartupHandle {
+    inner: Arc<McpStartupInner>,
+}
+
+impl McpStartupHandle {
+    fn new(
+        tool_registry: Arc<ToolRegistry>,
+        servers: Vec<(String, McpServerConfig)>,
+        timeout: Duration,
+        start_immediately: bool,
+    ) -> Self {
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+        let handle = Self {
+            inner: Arc::new(McpStartupInner {
+                state: StdMutex::new(McpStartupState {
+                    pending: Some(McpPendingDiscovery {
+                        tool_registry,
+                        servers,
+                        timeout,
+                        done_tx,
+                    }),
+                    abort_handle: None,
+                }),
+                done_rx,
+                tools_epoch: Arc::new(AtomicU64::new(0)),
+            }),
+        };
+        if start_immediately {
+            handle.ensure_started();
+        }
+        handle
+    }
+
+    fn ensure_started(&self) {
+        if let Ok(mut state) = self.inner.state.lock() {
+            if let Some(McpPendingDiscovery {
+                tool_registry,
+                servers,
+                timeout,
+                done_tx,
+            }) = state.pending.take()
+            {
+                let tools_epoch = Arc::clone(&self.inner.tools_epoch);
+                let task = tokio::spawn(async move {
+                    connect_mcp_servers_with_timeout(tool_registry, servers, timeout, &tools_epoch)
+                        .await;
+                    let _ = done_tx.send(true);
+                });
+                state.abort_handle = Some(task.abort_handle());
+            }
+        }
+    }
+
+    pub(crate) async fn wait_until_ready_or_interrupted(
+        &self,
+        interrupt: &hermes_agent::InterruptController,
+    ) {
+        if interrupt.is_interrupted() {
+            return;
+        }
+        self.ensure_started();
+        let mut done_rx = self.inner.done_rx.clone();
+        tokio::select! {
+            biased;
+            _ = interrupt.interrupted() => {}
+            _ = done_rx.wait_for(|done| *done) => {}
+        }
+    }
+
+    pub(crate) fn tools_epoch(&self) -> u64 {
+        self.inner.tools_epoch.load(Ordering::Acquire)
+    }
+}
+
+fn prepare_configured_mcp_servers(
     config: &GatewayConfig,
     state_root: &Path,
     tool_registry: &Arc<ToolRegistry>,
-) {
+) -> Option<Vec<(String, McpServerConfig)>> {
     if config.mcp_servers.is_empty() {
-        return;
+        return None;
     }
     let records = match load_mcp_config_if_exists(&state_root.join("mcp_servers.json")) {
         Ok(records) => records,
         Err(err) => {
             tracing::warn!("Skipping MCP discovery: cannot load launch records: {err}");
-            return;
+            return None;
         }
     };
     let servers = session_mcp_server_configs(&config.mcp_servers, records.as_ref());
     if servers.is_empty() {
-        return;
+        return None;
     }
     if config.mcp_tool_mode == hermes_config::McpToolMode::Gateway {
         // Before connecting, so the tool list is the same whichever servers
@@ -391,21 +509,87 @@ pub async fn connect_configured_mcp_servers(
             cli_mcp_gateway_scope(config),
         );
     }
-    let mut manager = McpManager::new(Arc::clone(tool_registry));
-    connect_mcp_with_timeout(&mut manager, servers, MCP_STARTUP_TIMEOUT).await;
+    Some(servers)
 }
 
-async fn connect_mcp_with_timeout(
-    manager: &mut McpManager,
+/// Prepare configured MCP servers for an `App` session using non-blocking startup.
+///
+/// Returns `None` when no MCP servers are configured or launch records fail to load.
+pub(crate) fn start_configured_mcp_servers(
+    config: &GatewayConfig,
+    state_root: &Path,
+    tool_registry: &Arc<ToolRegistry>,
+    start_immediately: bool,
+) -> Option<McpStartupHandle> {
+    let servers = prepare_configured_mcp_servers(config, state_root, tool_registry)?;
+    Some(McpStartupHandle::new(
+        Arc::clone(tool_registry),
+        servers,
+        MCP_STARTUP_TIMEOUT,
+        start_immediately,
+    ))
+}
+
+/// Connect the MCP servers configured in config.yaml and register their tools
+/// in `tool_registry`, as ACP does for the servers its client supplies.
+///
+/// Servers that fail or time out are logged and skipped. Each registered tool
+/// holds its own client, so connections last as long as `tool_registry`.
+pub async fn connect_configured_mcp_servers(
+    config: &GatewayConfig,
+    state_root: &Path,
+    tool_registry: &Arc<ToolRegistry>,
+) {
+    let Some(servers) = prepare_configured_mcp_servers(config, state_root, tool_registry) else {
+        return;
+    };
+    let tools_epoch = AtomicU64::new(0);
+    connect_mcp_servers_with_timeout(
+        Arc::clone(tool_registry),
+        servers,
+        MCP_STARTUP_TIMEOUT,
+        &tools_epoch,
+    )
+    .await;
+}
+
+async fn connect_mcp_servers_with_timeout(
+    tool_registry: Arc<ToolRegistry>,
     servers: Vec<(String, McpServerConfig)>,
     timeout: Duration,
+    tools_epoch: &AtomicU64,
 ) {
-    let discovery = manager.connect_all_parallel(servers);
-    if tokio::time::timeout(timeout, discovery).await.is_err() {
-        let secs = timeout.as_secs();
-        let connected = manager.connected_servers();
-        tracing::warn!("MCP discovery timed out after {secs}s; continuing with {connected:?}");
+    let mut seen_names = HashSet::with_capacity(servers.len());
+    let mut join_set = tokio::task::JoinSet::new();
+    for (name, server_config) in servers {
+        if !seen_names.insert(name.clone()) {
+            continue;
+        }
+        let registry = Arc::clone(&tool_registry);
+        join_set.spawn(async move {
+            let mut manager = McpManager::new(registry);
+            let reports = manager
+                .connect_all_parallel(vec![(name.clone(), server_config)])
+                .await;
+            let connected = reports.first().is_some_and(|report| report.connected);
+            (name, connected)
+        });
     }
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut connected = Vec::new();
+    while let Ok(next) = tokio::time::timeout_at(deadline, join_set.join_next()).await {
+        let Some(joined) = next else {
+            return;
+        };
+        if let Ok((name, true)) = joined {
+            connected.push(name);
+            tools_epoch.fetch_add(1, Ordering::Release);
+        }
+    }
+    drop(join_set);
+    let secs = timeout.as_secs();
+    tracing::warn!("MCP discovery timed out after {secs}s; continuing with {connected:?}");
 }
 
 /// The MCP tools the CLI's gateway may reach under `config`.
@@ -1459,15 +1643,20 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let registry = Arc::new(ToolRegistry::new());
-        let mut manager = McpManager::new(registry);
         let cfg = McpServerConfig::http(format!("http://{addr}/mcp"));
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::WARN)
             .with_writer(std::io::sink)
             .finish();
-        connect_mcp_with_timeout(&mut manager, vec![("slow".into(), cfg)], Duration::ZERO)
-            .with_subscriber(subscriber)
-            .await;
+        let tools_epoch = AtomicU64::new(0);
+        connect_mcp_servers_with_timeout(
+            registry,
+            vec![("slow".into(), cfg)],
+            Duration::ZERO,
+            &tools_epoch,
+        )
+        .with_subscriber(subscriber)
+        .await;
         drop(listener);
 
         let adapter = RecordingAdapter::new("slack");
@@ -1478,6 +1667,521 @@ mod tests {
         assert!(adapter.is_running());
         assert_eq!(adapter.platform_name(), "slack");
         adapter.stop().await.unwrap();
+    }
+
+    async fn tcp_blackhole_stub() -> (String, Arc<std::sync::atomic::AtomicUsize>, StubGuard) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind blackhole");
+        let url = format!("http://{}/mcp", listener.local_addr().expect("addr"));
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_bg = Arc::clone(&accepted);
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    result = listener.accept() => {
+                        if let Ok((stream, _)) = result {
+                            accepted_bg.fetch_add(1, Ordering::SeqCst);
+                            held.push(stream);
+                        }
+                    }
+                }
+            }
+        });
+        (url, accepted, StubGuard(Some(shutdown_tx)))
+    }
+
+    async fn closed_port_mcp_url() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("addr");
+        drop(listener);
+        format!("http://{addr}/mcp")
+    }
+
+    fn test_cli_for_home(home: &Path) -> crate::cli::Cli {
+        use clap::Parser as _;
+        crate::cli::Cli::try_parse_from([
+            "hermes",
+            "-C",
+            home.to_str().expect("utf-8 home"),
+            "--ignore-user-config",
+            "--ignore-rules",
+        ])
+        .expect("parse test cli")
+    }
+
+    fn attach_test_tui_stream(
+        app: &mut crate::app::App,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<crate::tui::Event> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        app.set_stream_handle(Some(crate::tui::StreamHandle::from(tx)));
+        rx
+    }
+
+    #[tokio::test]
+    async fn app_ondemand_local_slash_commands_skip_dead_and_blackhole_mcp_servers() {
+        let _env = crate::test_env_lock::lock_async().await;
+        let refused_url = closed_port_mcp_url().await;
+        let (blackhole_url, accepted, _blackhole) = tcp_blackhole_stub().await;
+
+        let home = TempDir::new().expect("home");
+        std::fs::write(
+            home.path().join("config.yaml"),
+            format!(
+                "sessions:\n  auto_prune: false\nmcp_servers:\n  - name: refused\n    url: \"{refused_url}\"\n  - name: blackhole\n    url: \"{blackhole_url}\"\n"
+            ),
+        )
+        .expect("write config");
+
+        let started = std::time::Instant::now();
+        let mut app = crate::app::App::new_with_mcp_mode(
+            test_cli_for_home(home.path()),
+            McpStartupMode::OnDemand,
+        )
+        .await
+        .expect("build on-demand app");
+        app.handle_input("/status").await.expect("/status");
+        app.handle_input("/mcp").await.expect("/mcp");
+        let _tui_rx = attach_test_tui_stream(&mut app);
+        app.handle_input("/reload skills")
+            .await
+            .expect("/reload skills");
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "on-demand local slash commands must not block on MCP startup (took {elapsed:?})"
+        );
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            0,
+            "local slash commands must not open connections to hanging MCP servers"
+        );
+        // Dropping an unstarted OnDemand app leaves no leaked tasks or registry refs.
+        let weak_registry = app.tool_registry.downgrade();
+        drop(app);
+        assert!(weak_registry.upgrade().is_none());
+
+        // Empty profile baseline: OnDemand and Background both return None handles cleanly.
+        let empty_home = TempDir::new().expect("empty home");
+        std::fs::write(
+            empty_home.path().join("config.yaml"),
+            "sessions:\n  auto_prune: false\n",
+        )
+        .expect("write empty config");
+        let mut empty_app = crate::app::App::new_with_mcp_mode(
+            test_cli_for_home(empty_home.path()),
+            McpStartupMode::OnDemand,
+        )
+        .await
+        .expect("build empty app");
+        empty_app.sync_mcp_tool_snapshot();
+        empty_app.ensure_mcp_connected().await;
+    }
+
+    #[tokio::test]
+    async fn app_ondemand_discovers_healthy_mcp_tools_for_tools_reload_and_llm_turns() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _env = crate::test_env_lock::lock_async().await;
+        let prev_disable = std::env::var_os(hermes_app_runtime::QUERY_DISABLE_TOOLS_ENV_KEY);
+        std::env::remove_var(hermes_app_runtime::QUERY_DISABLE_TOOLS_ENV_KEY);
+        let prev_cl = std::env::var_os("HERMES_CONTEXTLATTICE_UI_STATUS");
+        std::env::set_var("HERMES_CONTEXTLATTICE_UI_STATUS", "off");
+
+        let (url, requests, _stub) = streamable_mcp_stub().await;
+        let llm = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": "chatcmpl-mcp-lazy",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gpt-5.5",
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop"
+                }]
+            })))
+            .mount(&llm)
+            .await;
+
+        let config_yaml = format!(
+            "model: openai:gpt-5.5\nstreaming:\n  enabled: false\nsessions:\n  auto_prune: false\nllm_providers:\n  openai:\n    api_key: test-key\n    base_url: \"{}\"\n    discover_models: false\n    models:\n      gpt-5.5: {{}}\nmcp_servers:\n  - name: composio\n    url: \"{url}\"\n  - name: composio\n    url: \"{url}\"\n",
+            llm.uri()
+        );
+
+        // 1. `/tools` connects lazily and exposes MCP tools in both registry and schemas.
+        let tools_home = TempDir::new().expect("tools home");
+        std::fs::write(tools_home.path().join("config.yaml"), &config_yaml).expect("write config");
+        let mut tools_app = crate::app::App::new_with_mcp_mode(
+            test_cli_for_home(tools_home.path()),
+            McpStartupMode::OnDemand,
+        )
+        .await
+        .expect("build tools app");
+        assert!(
+            requests.lock().expect("requests").is_empty(),
+            "OnDemand must not connect before /tools"
+        );
+        tools_app.handle_input("/tools").await.expect("/tools");
+        let tool_name = tools_app
+            .tool_schemas
+            .iter()
+            .map(|schema| schema.name.clone())
+            .find(|name| name.to_ascii_lowercase().contains("composio_search_tools"))
+            .expect("MCP tool should be offered after /tools");
+        assert!(
+            tools_app.agent.tool_registry.get(&tool_name).is_some(),
+            "agent tool registry must be synced after /tools"
+        );
+        let out = tools_app
+            .tool_registry
+            .dispatch_async(&tool_name, json!({"query": "calendar"}))
+            .await;
+        assert!(out.contains("found: calendar"), "{out}");
+
+        // 2. `/reload mcp` and `/reload` also connect lazily.
+        let reload_home = TempDir::new().expect("reload home");
+        std::fs::write(reload_home.path().join("config.yaml"), &config_yaml).expect("write config");
+        let mut reload_app = crate::app::App::new_with_mcp_mode(
+            test_cli_for_home(reload_home.path()),
+            McpStartupMode::OnDemand,
+        )
+        .await
+        .expect("build reload app");
+        let _reload_rx = attach_test_tui_stream(&mut reload_app);
+        reload_app
+            .handle_input("/reload mcp")
+            .await
+            .expect("/reload mcp");
+        assert!(reload_app
+            .tool_schemas
+            .iter()
+            .any(|schema| schema.name == tool_name));
+        reload_app.handle_input("/reload").await.expect("/reload");
+
+        // 3. Regular LLM turn (`handle_input` -> `run_agent`) discovers MCP tools before calling LLM.
+        let turn_home = TempDir::new().expect("turn home");
+        std::fs::write(turn_home.path().join("config.yaml"), &config_yaml).expect("write config");
+        let mut turn_app = crate::app::App::new_with_mcp_mode(
+            test_cli_for_home(turn_home.path()),
+            McpStartupMode::OnDemand,
+        )
+        .await
+        .expect("build turn app");
+        turn_app
+            .handle_input("hello tools")
+            .await
+            .expect("run turn");
+        let llm_requests = llm.received_requests().await.expect("llm requests");
+        let body: serde_json::Value = llm_requests
+            .last()
+            .expect("at least one llm request")
+            .body_json()
+            .expect("json request body");
+        let offered_tools = body["tools"].as_array().expect("tools array");
+        assert!(
+            offered_tools
+                .iter()
+                .any(|tool| tool["function"]["name"].as_str() == Some(tool_name.as_str())),
+            "LLM turn must include discovered MCP tool schema: {offered_tools:?}"
+        );
+
+        // 4. Direct `run_messages_with_current_agent_tools` with tools disabled skips MCP.
+        std::env::set_var(hermes_app_runtime::QUERY_DISABLE_TOOLS_ENV_KEY, "1");
+        let disabled_home = TempDir::new().expect("disabled home");
+        std::fs::write(disabled_home.path().join("config.yaml"), &config_yaml)
+            .expect("write config");
+        let req_count_before = requests.lock().expect("requests").len();
+        let mut disabled_app = crate::app::App::new_with_mcp_mode(
+            test_cli_for_home(disabled_home.path()),
+            McpStartupMode::OnDemand,
+        )
+        .await
+        .expect("build tool-disabled app");
+        disabled_app
+            .handle_input("no tools turn")
+            .await
+            .expect("run tool-disabled turn");
+        assert_eq!(
+            requests.lock().expect("requests").len(),
+            req_count_before,
+            "query with tools disabled must not connect MCP servers"
+        );
+
+        match prev_disable {
+            Some(v) => std::env::set_var(hermes_app_runtime::QUERY_DISABLE_TOOLS_ENV_KEY, v),
+            None => std::env::remove_var(hermes_app_runtime::QUERY_DISABLE_TOOLS_ENV_KEY),
+        }
+        match prev_cl {
+            Some(v) => std::env::set_var("HERMES_CONTEXTLATTICE_UI_STATUS", v),
+            None => std::env::remove_var("HERMES_CONTEXTLATTICE_UI_STATUS"),
+        }
+    }
+
+    #[tokio::test]
+    async fn app_background_mcp_startup_is_nonblocking_and_publishes_healthy_server_while_blackhole_hangs(
+    ) {
+        let _env = crate::test_env_lock::lock_async().await;
+        let (healthy_url, _requests, _healthy_stub) = streamable_mcp_stub().await;
+        let refused_url = closed_port_mcp_url().await;
+        let (blackhole_url, _accepted, _blackhole_stub) = tcp_blackhole_stub().await;
+
+        let home = TempDir::new().expect("home");
+        std::fs::write(
+            home.path().join("config.yaml"),
+            format!(
+                "sessions:\n  auto_prune: false\nmcp_servers:\n  - name: healthy\n    url: \"{healthy_url}\"\n  - name: refused\n    url: \"{refused_url}\"\n  - name: blackhole\n    url: \"{blackhole_url}\"\n"
+            ),
+        )
+        .expect("write config");
+
+        let started = std::time::Instant::now();
+        let mut app = crate::app::App::new_with_mcp_mode(
+            test_cli_for_home(home.path()),
+            McpStartupMode::Background,
+        )
+        .await
+        .expect("build background app");
+        let startup_elapsed = started.elapsed();
+        assert!(
+            startup_elapsed < Duration::from_secs(2),
+            "Background App startup must not block on refused/blackhole MCP servers (took {startup_elapsed:?})"
+        );
+
+        // Even while the blackhole server is still hanging for 60s, the healthy
+        // server registers its tool and `take_pending_theme_change` / `prepare_user_message`
+        // syncs `tool_schemas` and `agent` without blocking.
+        let mut synced = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            let _ = app.take_pending_theme_change();
+            if app.tool_schemas.iter().any(|schema| {
+                schema
+                    .name
+                    .to_ascii_lowercase()
+                    .contains("composio_search_tools")
+            }) {
+                synced = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            synced,
+            "healthy MCP server must become usable even while blackhole server hangs"
+        );
+        // Repeat sync when epoch is unchanged is a fast no-op.
+        let _ = app.prepare_user_message("hello");
+
+        // Cover sync failure path and fail-closed skip when tool_snapshot_sync_error is set.
+        let mut failed_app = app.clone();
+        let model = failed_app.current_model.clone();
+        failed_app.force_model_rebuild_failure_for_test(&model);
+        let refresh = failed_app.refresh_agent_tool_snapshot();
+        assert!(refresh.rebuild_error.is_some());
+        failed_app.sync_mcp_tool_snapshot();
+        drop(failed_app);
+
+        // Early drop while blackhole is still hanging must return immediately.
+        let drop_started = std::time::Instant::now();
+        drop(app);
+        assert!(drop_started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn mcp_startup_handles_ctrl_c_interrupt_mixed_timeout_and_stdio_child_cleanup() {
+        let _env = crate::test_env_lock::lock_async().await;
+        let prev_disable = std::env::var_os(hermes_app_runtime::QUERY_DISABLE_TOOLS_ENV_KEY);
+        std::env::remove_var(hermes_app_runtime::QUERY_DISABLE_TOOLS_ENV_KEY);
+
+        // 1. Mixed healthy + blackhole with short timeout keeps healthy tools and warns cleanly.
+        let (healthy_url, _requests, _healthy_stub) = streamable_mcp_stub().await;
+        let (blackhole_url, _accepted, _blackhole_stub) = tcp_blackhole_stub().await;
+        let registry = Arc::new(ToolRegistry::new());
+        let epoch = AtomicU64::new(0);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(std::io::sink)
+            .finish();
+        let mixed_start = std::time::Instant::now();
+        connect_mcp_servers_with_timeout(
+            Arc::clone(&registry),
+            vec![
+                ("healthy".into(), McpServerConfig::http(&healthy_url)),
+                ("healthy".into(), McpServerConfig::http(&healthy_url)),
+                ("blackhole".into(), McpServerConfig::http(&blackhole_url)),
+            ],
+            Duration::from_millis(400),
+            &epoch,
+        )
+        .with_subscriber(subscriber)
+        .await;
+        assert!(
+            mixed_start.elapsed() < Duration::from_secs(3),
+            "mixed timeout should bound blackhole server"
+        );
+        assert_eq!(epoch.load(Ordering::Acquire), 1);
+        assert!(
+            registry.list_tools().iter().any(|tool| tool
+                .name
+                .to_ascii_lowercase()
+                .contains("composio_search_tools")),
+            "healthy server tools must remain registered after sibling timeout"
+        );
+
+        // 2. Ctrl+C interrupt wakes `ensure_mcp_connected`, `ensure_mcp_connected_for_command`,
+        //    and `run_agent` immediately without waiting for a 60s blackhole.
+        let home = TempDir::new().expect("home");
+        std::fs::write(
+            home.path().join("config.yaml"),
+            format!(
+                "sessions:\n  auto_prune: false\nmcp_servers:\n  - name: blackhole\n    url: \"{blackhole_url}\"\n"
+            ),
+        )
+        .expect("write config");
+        let mut app = crate::app::App::new_with_mcp_mode(
+            test_cli_for_home(home.path()),
+            McpStartupMode::OnDemand,
+        )
+        .await
+        .expect("build interrupt app");
+
+        // Pre-interrupted with preserve_interrupt_on_next_run returns immediately without spawning.
+        app.interrupt_controller.interrupt(None);
+        app.preserve_interrupt_on_next_run = true;
+        let pre_start = std::time::Instant::now();
+        app.ensure_mcp_connected_for_command().await;
+        assert!(pre_start.elapsed() < Duration::from_secs(1));
+
+        // Async Ctrl+C during wait wakes immediately inside `run_agent` too.
+        let stopper = app.interrupt_controller.clone();
+        let stop_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            stopper.interrupt(None);
+        });
+        app.preserve_interrupt_on_next_run = false;
+        let run_start = std::time::Instant::now();
+        app.submit_user_message("hello interrupted")
+            .await
+            .expect("interrupted run_agent returns Ok");
+        let _ = stop_task.await;
+        assert!(
+            run_start.elapsed() < Duration::from_secs(2),
+            "Ctrl+C must cancel waiting on hanging MCP discovery"
+        );
+        assert!(app.last_run_interrupted);
+
+        // Also cover rebuild error branch inside sync_mcp_tool_snapshot when epoch advances.
+        let healthy_home = TempDir::new().expect("healthy home");
+        std::fs::write(
+            healthy_home.path().join("config.yaml"),
+            format!(
+                "sessions:\n  auto_prune: false\nmcp_servers:\n  - name: healthy\n    url: \"{healthy_url}\"\n"
+            ),
+        )
+        .expect("write healthy config");
+        let mut fail_sync_app = crate::app::App::new_with_mcp_mode(
+            test_cli_for_home(healthy_home.path()),
+            McpStartupMode::OnDemand,
+        )
+        .await
+        .expect("build fail-sync app");
+        let active_model = fail_sync_app.current_model.clone();
+        fail_sync_app.force_model_rebuild_failure_for_test(&active_model);
+        fail_sync_app.ensure_mcp_connected().await;
+        assert!(fail_sync_app.check_tool_snapshot_sync(true).is_err());
+
+        match prev_disable {
+            Some(v) => std::env::set_var(hermes_app_runtime::QUERY_DISABLE_TOOLS_ENV_KEY, v),
+            None => std::env::remove_var(hermes_app_runtime::QUERY_DISABLE_TOOLS_ENV_KEY),
+        }
+    }
+
+    #[test]
+    fn mcp_startup_early_drop_kills_hanging_stdio_child() {
+        let _env = crate::test_env_lock::lock();
+        let prev_sandbox = std::env::var_os("HERMES_MCP_SANDBOX_PROFILE");
+        std::env::remove_var("HERMES_MCP_SANDBOX_PROFILE");
+
+        let home = TempDir::new().expect("stdio temp home");
+        let script = home.path().join("hang_mcp_stdio.mjs");
+        std::fs::write(
+            &script,
+            "import net from 'node:net';\nconst s = net.connect(Number(process.argv[2]), '127.0.0.1');\nsetInterval(() => {}, 10000);\n",
+        )
+        .expect("write hanging stdio script");
+
+        let runtime = tokio::runtime::Runtime::new().expect("build tokio runtime");
+        let weak_registry = runtime.block_on(async {
+            let probe_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind stdio probe listener");
+            let probe_port = probe_listener.local_addr().expect("probe addr").port();
+            let stdio_registry = Arc::new(ToolRegistry::new());
+            let weak = stdio_registry.downgrade();
+            let stdio_cfg = McpServerConfig::stdio(
+                "node",
+                vec![
+                    script.to_str().expect("utf-8 script path").to_string(),
+                    probe_port.to_string(),
+                ],
+            );
+
+            let handle = McpStartupHandle::new(
+                Arc::clone(&stdio_registry),
+                vec![("hang-stdio".into(), stdio_cfg)],
+                MCP_STARTUP_TIMEOUT,
+                true,
+            );
+            let (mut peer, _) =
+                tokio::time::timeout(Duration::from_secs(5), probe_listener.accept())
+                    .await
+                    .expect("stdio child should connect to probe listener")
+                    .expect("accept stdio child probe");
+
+            // Drop the handle before discovery finishes: the OS closes the peer
+            // socket once the stdio child process is terminated.
+            drop(handle);
+            let mut buf = [0u8; 1];
+            let closed = tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::io::AsyncReadExt::read(&mut peer, &mut buf),
+            )
+            .await
+            .expect("stdio child process must be killed when McpStartupHandle drops");
+            assert!(
+                matches!(closed, Ok(0) | Err(_)),
+                "expected EOF or reset after stdio child termination, got {closed:?}"
+            );
+            drop(stdio_registry);
+            weak
+        });
+
+        let bound = Duration::from_secs(3);
+        let shutdown = std::time::Instant::now();
+        runtime.shutdown_timeout(bound);
+        assert!(
+            shutdown.elapsed() < bound,
+            "runtime shutdown must not hang on cancelled MCP discovery"
+        );
+        assert!(
+            weak_registry.upgrade().is_none(),
+            "tool registry must not outlive cancelled MCP discovery"
+        );
+
+        match prev_sandbox {
+            Some(v) => std::env::set_var("HERMES_MCP_SANDBOX_PROFILE", v),
+            None => std::env::remove_var("HERMES_MCP_SANDBOX_PROFILE"),
+        }
     }
 }
 

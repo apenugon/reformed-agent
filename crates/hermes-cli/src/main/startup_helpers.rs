@@ -247,7 +247,11 @@ async fn handle_local_slash_query(cli: Cli, query: &str) -> Result<bool, AgentEr
     if cli.allow_tools {
         std::env::remove_var(hermes_app_runtime::QUERY_DISABLE_TOOLS_ENV_KEY);
     }
-    let mut app = App::new(cli).await?;
+    let mut app = App::new_with_mcp_mode(
+        cli,
+        hermes_cli::runtime_tool_wiring::McpStartupMode::OnDemand,
+    )
+    .await?;
     app.handle_input(query).await?;
     Ok(true)
 }
