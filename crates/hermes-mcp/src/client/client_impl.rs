@@ -31,6 +31,9 @@ impl McpClient {
             supports_prompts: false,
             connect_timeout: Duration::from_secs(MCP_CONNECT_TIMEOUT_SECS),
             connection_generation: 0,
+            parallel_call_limiter: Arc::new(tokio::sync::Semaphore::new(
+                DEFAULT_MAX_PARALLEL_MCP_CALLS,
+            )),
             #[cfg(test)]
             call_timeout_override: None,
         }
@@ -346,6 +349,25 @@ impl McpClient {
         }))
     }
 
+    fn try_prepare_parallel_call(
+        &mut self,
+        name: &str,
+        arguments: &Value,
+    ) -> Result<ParallelAcquire, McpError> {
+        if !self.config.supports_parallel_tool_calls || !self.connected {
+            return Ok(ParallelAcquire::Serial);
+        }
+        match Arc::clone(&self.parallel_call_limiter).try_acquire_owned() {
+            Ok(permit) => match self.prepare_parallel_tool_call(name, arguments)? {
+                Some(prepared) => Ok(ParallelAcquire::Ready(Box::new(prepared), permit)),
+                None => Ok(ParallelAcquire::Serial),
+            },
+            Err(_) => Ok(ParallelAcquire::Wait(Arc::clone(
+                &self.parallel_call_limiter,
+            ))),
+        }
+    }
+
     fn prepare_parallel_keepalive_ping(&mut self) -> Option<PreparedKeepalivePing> {
         if !self.config.supports_parallel_tool_calls || !self.connected || self.ping_unsupported {
             return None;
@@ -458,6 +480,7 @@ impl McpClient {
         let sampling_config = self.sampling_config.clone();
         let sampling_callback = self.sampling_callback.clone();
         let connect_timeout = self.connect_timeout;
+        let parallel_call_limiter = Arc::clone(&self.parallel_call_limiter);
         #[cfg(test)]
         let call_timeout_override = self.call_timeout_override;
         let next_generation = self.connection_generation.wrapping_add(1);
@@ -474,6 +497,7 @@ impl McpClient {
 
         let mut replacement = McpClient::new(config);
         replacement.connect_timeout = connect_timeout;
+        replacement.parallel_call_limiter = parallel_call_limiter;
         #[cfg(test)]
         {
             replacement.call_timeout_override = call_timeout_override;
@@ -1512,6 +1536,12 @@ struct PreparedParallelCall {
     generation: u64,
 }
 
+enum ParallelAcquire {
+    Serial,
+    Ready(Box<PreparedParallelCall>, tokio::sync::OwnedSemaphorePermit),
+    Wait(Arc<tokio::sync::Semaphore>),
+}
+
 struct PreparedKeepalivePing {
     id: u64,
     message: Value,
@@ -1577,6 +1607,7 @@ async fn sync_rotated_session_id(
 
 async fn parse_streamable_messages(
     shared: &SharedMcpClient,
+    generation: u64,
     id: u64,
     messages: Vec<Value>,
 ) -> Result<Value, McpError> {
@@ -1592,6 +1623,9 @@ async fn parse_streamable_messages(
         }
         if response.get("method").and_then(Value::as_str).is_some() {
             let mut client = shared.lock().await;
+            if !client.connected || client.connection_generation != generation {
+                return Err(McpError::ConnectionClosed);
+            }
             if let Some(reply) = client.handle_server_request_message(response).await {
                 client.transport_mut()?.send(reply).await?;
             }
@@ -1669,9 +1703,10 @@ async fn execute_parallel_tool_call(
                 session_id,
             )
             .await;
-            let result = parse_streamable_messages(shared, prepared.id, messages)
-                .await
-                .map_err(ParallelCallFailure::Terminal)?;
+            let result =
+                parse_streamable_messages(shared, prepared.generation, prepared.id, messages)
+                    .await
+                    .map_err(ParallelCallFailure::Terminal)?;
             McpClient::format_tool_call_result(result).map_err(ParallelCallFailure::Terminal)
         }
     }
@@ -1704,20 +1739,50 @@ async fn coordinate_reconnect(
     Ok(true)
 }
 
+async fn acquire_parallel_call(
+    shared: &SharedMcpClient,
+    permit: &mut Option<tokio::sync::OwnedSemaphorePermit>,
+    name: &str,
+    arguments: &Value,
+) -> Result<Option<PreparedParallelCall>, McpError> {
+    loop {
+        let mut client = shared.lock().await;
+        if permit.is_some() {
+            return client.prepare_parallel_tool_call(name, arguments);
+        }
+        match client.try_prepare_parallel_call(name, arguments)? {
+            ParallelAcquire::Serial => return Ok(None),
+            ParallelAcquire::Ready(prepared, acquired) => {
+                *permit = Some(acquired);
+                return Ok(Some(*prepared));
+            }
+            ParallelAcquire::Wait(limiter) => {
+                drop(client);
+                *permit = Some(
+                    limiter
+                        .acquire_owned()
+                        .await
+                        .expect("parallel call limiter is never closed"),
+                );
+            }
+        }
+    }
+}
+
 async fn call_tool_shared(
     shared: &SharedMcpClient,
     available: &AtomicBool,
     name: &str,
     arguments: Value,
 ) -> Result<Value, McpError> {
+    let mut permit = None;
     let mut retried_expired_session = false;
     loop {
-        let prepared = {
+        let Some(prepared) = acquire_parallel_call(shared, &mut permit, name, &arguments).await?
+        else {
+            drop(permit);
             let mut client = shared.lock().await;
-            match client.prepare_parallel_tool_call(name, &arguments)? {
-                Some(prepared) => prepared,
-                None => return client.call_tool(name, arguments).await,
-            }
+            return client.call_tool(name, arguments).await;
         };
 
         let failed_generation = prepared.generation;
@@ -1774,10 +1839,13 @@ async fn keepalive_probe_shared(shared: &SharedMcpClient) -> (Result<(), McpErro
         session_id,
     )
     .await;
-    match parse_streamable_messages(shared, prepared.id, messages).await {
+    match parse_streamable_messages(shared, generation, prepared.id, messages).await {
         Ok(_) => (Ok(()), Some(generation)),
         Err(McpError::MethodNotFound(msg)) => {
             let mut client = shared.lock().await;
+            if !client.connected || client.connection_generation != generation {
+                return (Err(McpError::ConnectionClosed), Some(generation));
+            }
             if !client.server_has_tools {
                 return (Err(McpError::MethodNotFound(msg)), Some(generation));
             }
@@ -1862,3 +1930,7 @@ mod coverage_gen_client_client_impl;
 #[cfg(test)]
 #[path = "tests/parallel_http_tests.rs"]
 mod parallel_http_tests;
+
+#[cfg(test)]
+#[path = "tests/parallel_keepalive_tests.rs"]
+mod parallel_keepalive_tests;

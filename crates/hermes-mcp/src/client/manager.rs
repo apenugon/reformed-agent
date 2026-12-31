@@ -672,6 +672,7 @@ impl McpManager {
             let supports_prompts = new_client.supports_prompts();
             let mut client = managed.client.lock().await;
             new_client.connection_generation = client.connection_generation.wrapping_add(1);
+            new_client.parallel_call_limiter = Arc::clone(&client.parallel_call_limiter);
             *client = new_client;
             (supports_resources, supports_prompts)
         };

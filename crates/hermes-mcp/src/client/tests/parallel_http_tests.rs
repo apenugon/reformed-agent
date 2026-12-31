@@ -6,7 +6,7 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-async fn read_http(stream: &mut TcpStream) -> Option<(String, String)> {
+pub(super) async fn read_http(stream: &mut TcpStream) -> Option<(String, String)> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 2048];
     let end = loop {
@@ -34,7 +34,7 @@ async fn read_http(stream: &mut TcpStream) -> Option<(String, String)> {
     Some((head, body))
 }
 
-fn header_value(head: &str, target: &str) -> Option<String> {
+pub(super) fn header_value(head: &str, target: &str) -> Option<String> {
     head.lines().find_map(|line| {
         let (k, v) = line.split_once(':')?;
         k.trim()
@@ -43,7 +43,7 @@ fn header_value(head: &str, target: &str) -> Option<String> {
     })
 }
 
-async fn reply_http(stream: &mut TcpStream, status: &str, headers: &str, body: &str) {
+pub(super) async fn reply_http(stream: &mut TcpStream, status: &str, headers: &str, body: &str) {
     let resp = format!(
         "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -51,12 +51,12 @@ async fn reply_http(stream: &mut TcpStream, status: &str, headers: &str, body: &
     let _ = stream.write_all(resp.as_bytes()).await;
 }
 
-async fn reply_json(stream: &mut TcpStream, extra_headers: &str, body: &Value) {
+pub(super) async fn reply_json(stream: &mut TcpStream, extra_headers: &str, body: &Value) {
     let headers = format!("Content-Type: application/json\r\n{extra_headers}");
     reply_http(stream, "200 OK", &headers, &body.to_string()).await;
 }
 
-async fn spawn_http_stub<F, Fut>(handler: F) -> (String, tokio::task::JoinHandle<()>)
+pub(super) async fn spawn_http_stub<F, Fut>(handler: F) -> (String, tokio::task::JoinHandle<()>)
 where
     F: Fn(String, Value, TcpStream) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
@@ -89,7 +89,7 @@ where
     (url, task)
 }
 
-async fn handle_handshake(
+pub(super) async fn handle_handshake(
     req: &Value,
     stream: &mut TcpStream,
     session_id: &str,
@@ -119,7 +119,11 @@ async fn handle_handshake(
     }
 }
 
-async fn connect_test_client(url: &str, parallel: bool, modern_http: bool) -> SharedMcpClient {
+pub(super) async fn connect_test_client(
+    url: &str,
+    parallel: bool,
+    modern_http: bool,
+) -> SharedMcpClient {
     let mut cfg = McpServerConfig::http(url).with_parallel_tool_calls(parallel);
     if modern_http {
         cfg.modern_http = Some(true);
@@ -339,261 +343,106 @@ async fn parallel_session_rotation_and_streamable_message_edge_cases() {
     stub.abort();
 }
 
-async fn handle_ping_mode(
-    mode: usize,
-    req_id: &Value,
-    stream: &mut TcpStream,
-    ping_started: &tokio::sync::Notify,
+async fn spawn_counting_op_stub() -> (
+    String,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
 ) {
-    match mode {
-        0 => {
-            reply_json(
-                stream,
-                "",
-                &json!({"jsonrpc":"2.0","id":req_id,"result":{}}),
-            )
-            .await
-        }
-        1 => {
-            let r = json!({"jsonrpc":"2.0","id":req_id,"error":{"code":-32601,"message":"Method not found"}});
-            reply_json(stream, "", &r).await;
-        }
-        2 => {
-            let r = json!({"jsonrpc":"2.0","id":req_id,"error":{"code":-32000,"message":"ping failure"}});
-            reply_json(stream, "", &r).await;
-        }
-        3 => tokio::time::sleep(Duration::from_millis(250)).await,
-        _ => {
-            ping_started.notify_one();
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-    }
-}
-
-struct KeepaliveStub {
-    url: String,
-    ping_mode: Arc<std::sync::atomic::AtomicUsize>,
-    tools_empty: Arc<AtomicBool>,
-    ping_started: Arc<tokio::sync::Notify>,
-    init_count: Arc<std::sync::atomic::AtomicUsize>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for KeepaliveStub {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-async fn start_keepalive_stub() -> KeepaliveStub {
-    let ping_mode = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let tools_empty = Arc::new(AtomicBool::new(false));
-    let ping_started = Arc::new(tokio::sync::Notify::new());
-    let init_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let (m, e, ps, ic) = (
-        Arc::clone(&ping_mode),
-        Arc::clone(&tools_empty),
-        Arc::clone(&ping_started),
-        Arc::clone(&init_count),
-    );
-    let (url, task) = spawn_http_stub(move |_, req, mut stream| {
-        let (m, e, ps, ic) = (
-            Arc::clone(&m),
-            Arc::clone(&e),
-            Arc::clone(&ps),
-            Arc::clone(&ic),
-        );
+    let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (inf, pk) = (Arc::clone(&in_flight), Arc::clone(&peak));
+    let (url, stub) = spawn_http_stub(move |_, req, mut stream| {
+        let (inf, pk) = (Arc::clone(&inf), Arc::clone(&pk));
         async move {
-            if req["method"] == "initialize" {
-                ic.fetch_add(1, Ordering::SeqCst);
-            }
-            let tools = if e.load(Ordering::SeqCst) {
-                json!([])
-            } else {
-                json!([{"name":"op","inputSchema":{"type":"object"}}])
-            };
+            let tools = json!([{"name":"op","inputSchema":{"type":"object"}}]);
             if handle_handshake(&req, &mut stream, "s1", tools).await {
                 return;
             }
-            if req["method"] == "ping" {
-                handle_ping_mode(m.load(Ordering::SeqCst), &req["id"], &mut stream, &ps).await;
+            if req["method"] == "tools/call" {
+                let cur = inf.fetch_add(1, Ordering::SeqCst) + 1;
+                pk.fetch_max(cur, Ordering::SeqCst);
+                let ms = req["params"]["arguments"]["ms"].as_u64().unwrap_or(45);
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                inf.fetch_sub(1, Ordering::SeqCst);
+                let r = json!({"jsonrpc":"2.0","id":req["id"],"result":{"content":[{"type":"text","text":"ok"}]}});
+                reply_json(&mut stream, "", &r).await;
             }
         }
     })
     .await;
-    KeepaliveStub {
-        url,
-        ping_mode,
-        tools_empty,
-        ping_started,
-        init_count,
-        task,
-    }
+    (url, peak, stub)
 }
 
 #[tokio::test]
-async fn parallel_keepalive_probe_handles_ok_fallback_error_and_timeout() {
-    let stub = start_keepalive_stub().await;
-    let shared = connect_test_client(&stub.url, true, false).await;
-    let (res, probed_gen) = keepalive_probe_shared(&shared).await;
-    assert!(res.is_ok() && probed_gen.is_some());
+async fn parallel_limiter_bounds_in_flight_and_releases_permits_on_cancel() {
+    let (url, peak, stub) = spawn_counting_op_stub().await;
+    let shared = connect_test_client(&url, true, false).await;
+    let limiter = Arc::new(tokio::sync::Semaphore::new(2));
+    {
+        let mut guard = shared.lock().await;
+        guard.call_timeout_override = Some(Duration::from_secs(3));
+        guard.parallel_call_limiter = Arc::clone(&limiter);
+    }
+    let avail = Arc::new(AtomicBool::new(true));
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..6 {
+        let (s, a) = (Arc::clone(&shared), Arc::clone(&avail));
+        tasks.spawn(async move { call_tool_shared(&s, &a, "op", json!({"ms": 40})).await });
+    }
+    while let Some(res) = tasks.join_next().await {
+        assert_eq!(res.unwrap().unwrap(), "ok");
+    }
+    assert_eq!(peak.load(Ordering::SeqCst), 2);
+    assert_eq!(limiter.available_permits(), 2);
 
-    stub.ping_mode.store(1, Ordering::SeqCst);
-    assert!(keepalive_probe_shared(&shared).await.0.is_ok());
-    assert!(shared.lock().await.ping_unsupported);
-
-    stub.tools_empty.store(true, Ordering::SeqCst);
-    let empty = connect_test_client(&stub.url, true, false).await;
-    assert!(matches!(
-        keepalive_probe_shared(&empty).await.0,
-        Err(McpError::MethodNotFound(_))
-    ));
-
-    stub.ping_mode.store(2, Ordering::SeqCst);
-    assert!(matches!(
-        keepalive_probe_shared(&empty).await.0,
-        Err(McpError::Protocol { code: -32000, .. })
-    ));
-
-    stub.ping_mode.store(3, Ordering::SeqCst);
-    assert!(matches!(
-        keepalive_probe_shared(&empty).await.0,
-        Err(McpError::ConnectionError(ref msg)) if msg.contains("keepalive ping timed out")
-    ));
-}
-
-async fn trigger_keepalive_tick(
-    name: &str,
-    url: &str,
-    shared: &SharedMcpClient,
-    shutdown: Arc<AtomicBool>,
-) -> tokio::task::JoinHandle<()> {
-    let cfg = McpServerConfig::http(url)
-        .with_parallel_tool_calls(true)
-        .with_keepalive_interval(MIN_MCP_KEEPALIVE_INTERVAL_SECS);
-    let step = Duration::from_secs(MIN_MCP_KEEPALIVE_INTERVAL_SECS) + Duration::from_millis(1);
-    tokio::time::pause();
-    let task = spawn_keepalive_task(
-        name.into(),
-        &cfg,
-        Arc::downgrade(shared),
-        Arc::new(AtomicBool::new(true)),
-        shutdown,
+    // Cancelling a slow call releases its semaphore permit immediately.
+    let timed_out = tokio::time::timeout(
+        Duration::from_millis(25),
+        call_tool_shared(&shared, &avail, "op", json!({"ms": 400})),
     )
-    .unwrap();
-    tokio::task::yield_now().await;
-    tokio::time::advance(step).await;
-    tokio::time::resume();
-    task
-}
-
-#[tokio::test]
-async fn parallel_keepalive_task_releases_lock_and_skips_stale_reconnect() {
-    let stub = start_keepalive_stub().await;
-    stub.ping_mode.store(4, Ordering::SeqCst);
-    let shared_ka = connect_test_client(&stub.url, true, false).await;
-    shared_ka.lock().await.call_timeout_override = Some(Duration::from_millis(120));
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let task = trigger_keepalive_tick("ka-gen", &stub.url, &shared_ka, Arc::clone(&shutdown)).await;
-    tokio::time::timeout(Duration::from_secs(2), stub.ping_started.notified())
-        .await
-        .expect("keepalive ping reached server");
-    let advanced = {
-        let mut guard = tokio::time::timeout(Duration::from_millis(40), shared_ka.lock())
+    .await;
+    assert!(timed_out.is_err());
+    assert_eq!(limiter.available_permits(), 2);
+    assert_eq!(
+        call_tool_shared(&shared, &avail, "op", json!({"ms": 10}))
             .await
-            .expect("client lock stays free during parallel keepalive ping");
-        guard.connection_generation = guard.connection_generation.wrapping_add(1);
-        guard.connection_generation
-    };
-    tokio::time::sleep(Duration::from_millis(180)).await;
-    assert_eq!(shared_ka.lock().await.connection_generation, advanced);
-    shutdown.store(true, Ordering::SeqCst);
-    task.abort();
+            .unwrap(),
+        "ok"
+    );
+    assert_eq!(limiter.available_permits(), 2);
+    stub.abort();
 }
 
 #[tokio::test]
-async fn parallel_keepalive_task_reconnects_when_generation_is_unchanged() {
-    let stub = start_keepalive_stub().await;
-    stub.ping_mode.store(2, Ordering::SeqCst);
-    let shared_rec = connect_test_client(&stub.url, true, false).await;
-    let initial_gen = shared_rec.lock().await.connection_generation;
-    let init_before = stub.init_count.load(Ordering::SeqCst);
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let task =
-        trigger_keepalive_tick("ka-rec", &stub.url, &shared_rec, Arc::clone(&shutdown)).await;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while shared_rec.lock().await.connection_generation == initial_gen {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("keepalive reconnect should advance connection_generation");
-    assert!(stub.init_count.load(Ordering::SeqCst) > init_before);
-    shutdown.store(true, Ordering::SeqCst);
-    task.abort();
-}
-
-struct StaleCallTransport {
-    replies: VecDeque<Value>,
-}
-
-#[async_trait::async_trait]
-impl McpTransport for StaleCallTransport {
-    async fn start(&mut self) -> Result<(), McpError> {
-        Ok(())
-    }
-
-    async fn send(&mut self, message: Value) -> Result<(), McpError> {
-        if message["method"] == "tools/call" {
-            return Err(McpError::ConnectionClosed);
-        }
-        Ok(())
-    }
-
-    async fn receive(&mut self) -> Result<Value, McpError> {
-        self.replies
-            .pop_front()
-            .ok_or_else(|| McpError::ConnectionError("no scripted reply".into()))
-    }
-
-    async fn close(&mut self) -> Result<(), McpError> {
-        Ok(())
-    }
-}
-
-#[tokio::test]
-async fn manager_call_tool_stale_reconnect_advances_connection_generation() {
+async fn stale_generation_blocks_reverse_request_and_disconnected_wait_fallback() {
     let (url, stub) = spawn_http_stub(|_, req, mut stream| async move {
         let tools = json!([{"name":"op","inputSchema":{"type":"object"}}]);
-        let _ = handle_handshake(&req, &mut stream, "", tools).await;
+        let _ = handle_handshake(&req, &mut stream, "s1", tools).await;
     })
     .await;
+    let shared = connect_test_client(&url, true, false).await;
+    let stale_err = parse_streamable_messages(
+        &shared,
+        9999,
+        1,
+        vec![json!({"jsonrpc":"2.0","id":7,"method":"sampling/createMessage","params":{}})],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(stale_err, McpError::ConnectionClosed));
 
-    let transport = StaleCallTransport {
-        replies: VecDeque::from([
-            json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"stale"}}}),
-            json!({"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"op","inputSchema":{"type":"object"}}]}}),
-        ]),
-    };
-    let mut manager = McpManager::new(Arc::new(ToolRegistry::new()));
-    manager
-        .connect_with_transport_for_test("srv", McpServerConfig::http(&url), Box::new(transport))
-        .await
-        .unwrap();
-    let gen_before = manager.clients["srv"]
-        .client
-        .lock()
-        .await
-        .connection_generation;
-
-    let err = manager.call_tool("srv", "op", json!({})).await.unwrap_err();
-    assert!(matches!(err, McpError::ConnectionClosed));
-    let gen_after = manager.clients["srv"]
-        .client
-        .lock()
-        .await
-        .connection_generation;
-    assert_eq!(gen_after, gen_before + 1);
-    manager.disconnect("srv").await.unwrap();
+    // Exercise Wait -> disconnect -> Serial fallback path cleanly.
+    let limiter = Arc::new(tokio::sync::Semaphore::new(1));
+    let held = Arc::clone(&limiter).acquire_owned().await.unwrap();
+    shared.lock().await.parallel_call_limiter = Arc::clone(&limiter);
+    let avail = Arc::new(AtomicBool::new(true));
+    let (s, a) = (Arc::clone(&shared), Arc::clone(&avail));
+    let waiter = tokio::spawn(async move { call_tool_shared(&s, &a, "op", json!({})).await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    shared.lock().await.disconnect().await.unwrap();
+    drop(held);
+    let fallback_err = waiter.await.unwrap().unwrap_err();
+    assert!(fallback_err.to_string().contains("Not connected"));
+    assert_eq!(limiter.available_permits(), 1);
     stub.abort();
 }

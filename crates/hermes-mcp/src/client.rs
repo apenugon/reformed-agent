@@ -103,6 +103,10 @@ pub type LlmCallback = Arc<
 
 const DEFAULT_MCP_CALL_TIMEOUT_SECS: u64 = 300;
 const MAX_MCP_CALL_TIMEOUT_SECS: u64 = 900;
+/// Maximum concurrent in-flight HTTP `tools/call` exchanges per MCP server when
+/// `supports_parallel_tool_calls: true` is enabled, protecting small servers
+/// from unbounded request storms while allowing full parallel tool bursts.
+const DEFAULT_MAX_PARALLEL_MCP_CALLS: usize = 32;
 const DEFAULT_MCP_KEEPALIVE_INTERVAL_SECS: u64 = 180;
 const MIN_MCP_KEEPALIVE_INTERVAL_SECS: u64 = 5;
 const MCP_KEEPALIVE_PROBE_TIMEOUT_SECS: u64 = 30;
@@ -870,6 +874,9 @@ pub struct McpClient {
     /// Monotonic connection epoch incremented on connect, disconnect and
     /// reconnect to coordinate concurrent parallel HTTP recovery.
     connection_generation: u64,
+    /// Bounds concurrent in-flight HTTP `tools/call` exchanges when
+    /// `supports_parallel_tool_calls` is enabled; preserved across reconnects.
+    parallel_call_limiter: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
     call_timeout_override: Option<Duration>,
 }
