@@ -970,3 +970,11 @@ pub fn mask_with(text: &str, key: &str) -> String {
 #[cfg(test)]
 #[path = "secret_values_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "secret_values_env_tests.rs"]
+mod env_tests;
+
+#[cfg(test)]
+#[path = "secret_values_matcher_tests.rs"]
+mod matcher_tests;
