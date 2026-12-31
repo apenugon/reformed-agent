@@ -2122,6 +2122,10 @@ mod incremental_flush_tests;
 mod perf_tests;
 
 #[cfg(test)]
+#[path = "session_persistence/watermark_perf_tests.rs"]
+mod watermark_perf_tests;
+
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
