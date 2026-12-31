@@ -1316,4 +1316,393 @@ mod tests {
         std::fs::write(&double_bom, "\u{feff}\u{feff}You are a pirate assistant.").unwrap();
         assert_eq!(load_soul_md_from(&double_bom), None);
     }
+
+    // ---- Accounting, pruning, and truncation parity tests ----
+
+    fn oracle_content_chars(message: &Message) -> usize {
+        let content = message.content.as_deref().unwrap_or_default();
+        let Some(parts) = crate::provider::parse_acp_multimodal_parts(content) else {
+            return content.len();
+        };
+        parts
+            .iter()
+            .map(|part| {
+                part.as_object()
+                    .and_then(|obj| {
+                        if is_valid_image_part(obj) {
+                            Some(IMAGE_CHARS)
+                        } else if obj.len() == 2
+                            && obj.get("type").and_then(|v| v.as_str()) == Some("text")
+                        {
+                            obj.get("text").and_then(|v| v.as_str()).map(str::len)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| part.to_string().len())
+            })
+            .sum()
+    }
+
+    fn oracle_total_chars(messages: &[Message]) -> usize {
+        messages
+            .iter()
+            .map(|message| {
+                let args: usize = message
+                    .tool_calls
+                    .iter()
+                    .flatten()
+                    .map(|call| call.function.arguments.len())
+                    .sum();
+                oracle_content_chars(message) + args
+            })
+            .sum()
+    }
+
+    fn oracle_truncate_to_budget(
+        messages: &[Message],
+        max_context_chars: usize,
+        budget: &BudgetConfig,
+    ) -> Vec<Message> {
+        let mut out = messages.to_vec();
+        let max_chars = budget.max_aggregate_chars.min(max_context_chars);
+        let system_end = out
+            .iter()
+            .take_while(|m| m.role == MessageRole::System)
+            .count();
+        let mut current = oracle_total_chars(&out);
+        while current > max_chars && out.len() > system_end + 2 {
+            let removed = out.remove(system_end);
+            current = current.saturating_sub(oracle_total_chars(&[removed]));
+        }
+        out
+    }
+
+    #[test]
+    fn context_manager_preserves_send_sync_clone_debug() {
+        fn assert_traits<T: Send + Sync + Clone + std::fmt::Debug>() {}
+        assert_traits::<ContextManager>();
+    }
+
+    #[test]
+    fn multimodal_fast_path_matches_value_oracle_across_all_shapes() {
+        let prefix = crate::provider::ACP_MULTIMODAL_PREFIX;
+        let short_meta = "m".repeat(MAX_IMAGE_META_LEN);
+        let long_meta = "m".repeat(MAX_IMAGE_META_LEN + 1);
+        let raw_payloads = [
+            // Valid fast-path shapes (including whitespace around payload and escapes).
+            format!("  \n{prefix}[{{\"type\":\"text\",\"text\":\"line1\\nline2\"}}]  \t"),
+            format!("{prefix}[{{\"type\":\"text\",\"text\":\"\"}}]"),
+            format!("{prefix}[{{\"type\":\"image_url\",\"image_url\":\"data:image/png;base64,AA\",\"media_type\":\"image/png\",\"mime_type\":\"image/png\",\"detail\":\"{short_meta}\"}}]"),
+            format!("{prefix}[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"data:image/png;base64,AA\",\"detail\":\"high\"}}}}]"),
+            format!("{prefix}[{{\"type\":\"input_image\",\"url\":\"https://example.test/a.png\",\"detail\":\"low\"}}]"),
+            format!("{prefix}[{{\"type\":\"image\",\"data\":\"AAAA\",\"media_type\":\"image/png\",\"mime_type\":\"image/png\"}}]"),
+            format!("{prefix}[{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"image/png\",\"mime_type\":\"image/png\",\"data\":\"AAAA\"}}}}]"),
+            // Fallback triggers: non-array, empty array, non-object element, missing/unknown type.
+            format!("{prefix}{{\"type\":\"text\",\"text\":\"hi\"}}"),
+            format!("{prefix}[]"),
+            format!("{prefix}[123]"),
+            format!("{prefix}[{{\"url\":\"https://example.test/a.png\"}}]"),
+            format!("{prefix}[{{\"type\":\"file\",\"name\":\"plan.pdf\"}}]"),
+            // Fallback triggers: wrong value types for expecting() branches.
+            format!("{prefix}[{{\"type\":\"text\",\"text\":123}}]"),
+            format!("{prefix}[{{\"type\":\"image_url\",\"image_url\":123}}]"),
+            format!("{prefix}[{{\"type\":\"image\",\"source\":\"not-an-object\"}}]"),
+            // Fallback triggers: blank strings, duplicate keys, missing required keys, bad meta.
+            format!("{prefix}[{{\"type\":\"input_image\",\"image_url\":\"   \"}}]"),
+            format!("{prefix}[{{\"type\":\"input_image\",\"url\":\"   \"}}]"),
+            format!("{prefix}[{{\"type\":\"image\",\"data\":\"  \\u00a0 \"}}]"),
+            format!("{prefix}[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"a\",\"url\":\"b\"}}}}]"),
+            format!("{prefix}[{{\"type\":\"image_url\",\"image_url\":{{\"detail\":\"low\"}}}}]"),
+            format!("{prefix}[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"   \"}}}}]"),
+            format!("{prefix}[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"a\",\"detail\":\"{long_meta}\"}}}}]"),
+            format!("{prefix}[{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"a\",\"extra\":\"x\"}}}}]"),
+            format!("{prefix}[{{\"type\":\"image\",\"source\":{{\"data\":\"a\",\"data\":\"b\"}}}}]"),
+            format!("{prefix}[{{\"type\":\"image\",\"source\":{{\"media_type\":\"image/png\"}}}}]"),
+            format!("{prefix}[{{\"type\":\"image\",\"source\":{{\"data\":\"   \"}}}}]"),
+            format!("{prefix}[{{\"type\":\"image\",\"source\":{{\"data\":\"a\",\"media_type\":\"{long_meta}\"}}}}]"),
+            format!("{prefix}[{{\"type\":\"image\",\"source\":{{\"data\":\"a\",\"extra\":\"x\"}}}}]"),
+            format!("{prefix}[{{\"type\":\"text\",\"text\":\"a\",\"text\":\"b\"}}]"),
+            format!("{prefix}[{{\"type\":\"text\",\"text\":\"a\",\"detail\":\"low\"}}]"),
+            format!("{prefix}[{{\"type\":\"image_url\",\"image_url\":\"a\",\"url\":\"b\"}}]"),
+            format!("{prefix}[{{\"type\":\"image\",\"data\":\"a\",\"source\":{{\"data\":\"b\"}}}}]"),
+            format!("{prefix}[{{\"type\":\"image\",\"data\":\"a\",\"detail\":\"high\"}}]"),
+            format!("{prefix}[{{\"type\":\"image\",\"data\":\"a\",\"mime_type\":\"{long_meta}\"}}]"),
+            format!("{prefix}[{{\"type\":\"image_url\",\"url\":\"a\",\"text\":\"bad\"}}]"),
+            format!("{prefix}[{{\"\\u0074ype\":\"text\",\"text\":\"escaped-key\"}}]"),
+            // Mixed array exercising every valid branch inside the fallback path.
+            format!(
+                "{prefix}[{{\"type\":\"file\",\"name\":\"plan.pdf\"}},\
+                 {{\"type\":\"text\",\"text\":\"caption\"}},\
+                 {{\"type\":\"image_url\",\"image_url\":\"https://example.test/1.png\",\"detail\":\"high\"}},\
+                 {{\"type\":\"image_url\",\"image_url\":{{\"url\":\"https://example.test/2.png\",\"detail\":\"low\"}}}},\
+                 {{\"type\":\"input_image\",\"url\":\"https://example.test/3.png\",\"media_type\":\"image/png\"}},\
+                 {{\"type\":\"image\",\"data\":\"AA==\",\"mime_type\":\"image/png\"}},\
+                 {{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"BB==\"}}}}]"
+            ),
+            // Malformed JSON after valid prefix.
+            format!("{prefix}[{{\"type\":\"text\",\"text\":\"unclosed\""),
+        ];
+
+        for raw in raw_payloads {
+            let message = Message::user(raw.clone());
+            let expected = oracle_content_chars(&message);
+            assert_eq!(
+                content_chars_str(&raw),
+                expected,
+                "mismatch for multimodal payload: {raw}"
+            );
+            let mut cm = ContextManager::default_budget();
+            cm.add_message(message);
+            assert_eq!(cm.total_chars(), expected, "cached mismatch for: {raw}");
+        }
+    }
+
+    #[test]
+    fn total_chars_cache_invalidates_across_all_mutations_and_clones() {
+        let big_img = format!(
+            "{}[{{\"type\":\"text\",\"text\":\"look\"}},{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"data:image/png;base64,{}\"}}}}]",
+            crate::provider::ACP_MULTIMODAL_PREFIX,
+            "A".repeat(2 * 1024 * 1024)
+        );
+        let mut cm = ContextManager::new(500_000);
+        assert_eq!(cm.total_chars(), 0);
+
+        cm.add_message(Message::system("System"));
+        cm.add_message(Message::user(big_img.clone()));
+        cm.add_message(Message::user(big_img.clone()));
+        cm.add_message(Message::user(big_img));
+        let expected_after_imgs = oracle_total_chars(cm.get_messages());
+        assert_eq!(cm.total_chars(), expected_after_imgs);
+        assert_eq!(cm.total_chars(), expected_after_imgs);
+
+        // Clone while warm preserves exact count independently.
+        let mut warm_clone = cm.clone();
+        assert_eq!(warm_clone.total_chars(), expected_after_imgs);
+
+        // Direct mutation via get_messages_mut invalidates cache immediately.
+        cm.get_messages_mut()[0].content = Some("Updated system prompt".into());
+        // Adding a message while cache is invalidated stays consistent.
+        cm.add_message(Message::assistant_with_tool_calls(
+            Some("calling".into()),
+            vec![terminal_call(1)],
+        ));
+        let cold_clone = cm.clone();
+        let expected_after_mut = oracle_total_chars(cm.get_messages());
+        assert_eq!(cm.total_chars(), expected_after_mut);
+        assert_eq!(cold_clone.total_chars(), expected_after_mut);
+        assert_eq!(warm_clone.total_chars(), expected_after_imgs);
+
+        // Mutating tool_call arguments in place via get_messages_mut is reflected.
+        if let Some(calls) = cm
+            .get_messages_mut()
+            .last_mut()
+            .and_then(|m| m.tool_calls.as_mut())
+        {
+            calls[0].function.arguments.push_str("    ");
+        }
+        assert_eq!(cm.total_chars(), oracle_total_chars(cm.get_messages()));
+
+        // Compressing invalidates and recomputes accurately.
+        warm_clone.compress_now();
+        assert_eq!(
+            warm_clone.total_chars(),
+            oracle_total_chars(warm_clone.get_messages())
+        );
+
+        // Mid-turn reset clears messages and resets cache to zero.
+        cm.reset();
+        assert_eq!(cm.total_chars(), 0);
+        cm.add_message(Message::user("fresh start"));
+        assert_eq!(cm.total_chars(), 11);
+    }
+
+    #[test]
+    fn truncate_to_budget_matches_oracle_across_edge_cases_and_large_sessions() {
+        // Empty, all-system, and budget=0 edge cases.
+        let zero_budget = BudgetConfig {
+            max_result_size_chars: 100,
+            max_aggregate_chars: 0,
+        };
+        let mut empty = ContextManager::new(100);
+        empty.truncate_to_budget(&zero_budget);
+        assert!(empty.is_empty());
+        assert_eq!(empty.total_chars(), 0);
+
+        let mut all_system = ContextManager::new(100);
+        all_system.add_message(Message::system("sys1"));
+        all_system.add_message(Message::system("sys2"));
+        all_system.add_message(Message::system("sys3"));
+        let expected_sys = oracle_truncate_to_budget(all_system.get_messages(), 100, &zero_budget);
+        all_system.truncate_to_budget(&zero_budget);
+        assert_eq!(all_system.get_messages(), expected_sys.as_slice());
+        assert_eq!(
+            all_system.total_chars(),
+            oracle_total_chars(all_system.get_messages())
+        );
+
+        // 2,000-message session with system prompt, tool calls, tool results, and multimodal image.
+        let mut messages = Vec::with_capacity(2_000);
+        messages.push(Message::system("You are a concise assistant."));
+        messages.push(screenshot());
+        for i in 0..1_998 {
+            match i % 4 {
+                0 => messages.push(Message::user(format!("User turn {i}"))),
+                1 => messages.push(Message::assistant_with_tool_calls(
+                    Some(format!("Tool call {i}")),
+                    vec![terminal_call(i)],
+                )),
+                2 => messages.push(Message::tool_result(
+                    format!("call_{i}"),
+                    format!("Output {i}: {}", "x".repeat(120)),
+                )),
+                _ => messages.push(Message::assistant(format!("Reply {i}"))),
+            }
+        }
+
+        for limit in [0usize, 500, 4_000, 50_000, 10_000_000] {
+            let budget = BudgetConfig {
+                max_result_size_chars: 100_000,
+                max_aggregate_chars: limit,
+            };
+            let mut cm = ContextManager::new(10_000_000);
+            for msg in &messages {
+                cm.add_message(msg.clone());
+            }
+            let expected = oracle_truncate_to_budget(&messages, 10_000_000, &budget);
+            cm.truncate_to_budget(&budget);
+            assert_eq!(cm.get_messages(), expected.as_slice(), "limit={limit}");
+            assert_eq!(
+                cm.total_chars(),
+                oracle_total_chars(cm.get_messages()),
+                "cached total_chars mismatch for limit={limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn prune_tool_results_handles_misses_utf8_boundaries_cold_cache_and_partial_prunes() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join(tool_result_prune::PRUNED_SUBDIR);
+
+        // No archive configured -> no-op.
+        let mut no_archive = ContextManager::new(100_000);
+        no_archive.add_message(Message::tool_result("c0", "X".repeat(10_000)));
+        assert_eq!(
+            no_archive.prune_tool_results("s-none", 0),
+            tool_result_prune::PruneOutcome::default()
+        );
+
+        // Miss paths: too few messages, None content, short body, multi-byte UTF-8 >= 8000 bytes
+        // but < 8000 chars, and tool-step boundary step-back inside prunable_range_end.
+        let mut cm = ContextManager::new(200_000);
+        cm.set_tool_result_archive(archive.clone());
+        let mut empty_tool = Message::tool_result("c_none", "");
+        empty_tool.content = None;
+        let multibyte_short_chars = "河".repeat(4_000); // 12,000 bytes, 4,000 chars < 8,000.
+        assert!(multibyte_short_chars.len() >= tool_result_prune::MIN_RESULT_CHARS);
+        assert!(multibyte_short_chars.chars().count() < tool_result_prune::MIN_RESULT_CHARS);
+
+        cm.add_message(Message::user("start"));
+        cm.add_message(empty_tool);
+        cm.add_message(Message::tool_result("c_short", "x".repeat(4_096)));
+        cm.add_message(Message::tool_result("c_utf8", multibyte_short_chars));
+        // Add a tool-result boundary right at len - PROTECT_LAST_N.
+        cm.add_message(Message::assistant_with_tool_calls(
+            None,
+            vec![terminal_call(90), terminal_call(91)],
+        ));
+        cm.add_message(Message::tool_result("call_90", "Y".repeat(9_000)));
+        cm.add_message(Message::tool_result("call_91", "Z".repeat(9_000)));
+        for i in 0..tool_result_prune::PROTECT_LAST_N - 1 {
+            cm.add_message(Message::assistant(format!("pad {i}")));
+        }
+        // `history[len - PROTECT_LAST_N]` is `call_91` (MessageRole::Tool), so end backs up past
+        // both tool results leaving zero prunable candidates.
+        assert_eq!(
+            cm.prune_tool_results("s-boundary", 0),
+            tool_result_prune::PruneOutcome::default()
+        );
+        assert!(!archive.exists(), "miss must not create archive directory");
+
+        // Now add a user turn so call_90/call_91 move into the prunable prefix, plus a threshold
+        // miss where sum of candidates < min_reclaim_chars.
+        cm.add_message(Message::user("next turn"));
+        cm.add_message(Message::assistant("ok"));
+        assert_eq!(
+            cm.prune_tool_results("s-thresh-miss", 100_000),
+            tool_result_prune::PruneOutcome::default()
+        );
+        assert!(!archive.exists(), "threshold miss must not create archive");
+
+        // Near-miss: pre-check passes, but archive path is blocked by a regular file -> pruned=0.
+        let blocker = dir.path().join("blocked");
+        std::fs::write(&blocker, "not a dir").unwrap();
+        let mut blocked_cm = cm.clone();
+        blocked_cm.set_tool_result_archive(blocker.join(tool_result_prune::PRUNED_SUBDIR));
+        assert_eq!(
+            blocked_cm.prune_tool_results("s-blocked", 1),
+            tool_result_prune::PruneOutcome::default()
+        );
+
+        // Partial prune + warm cache: one skill_view (skipped by tool_result_prune) + two normal
+        // large results (pruned) + one prefill-protected assistant caller.
+        let skill_call = ToolCall {
+            id: "skill_1".into(),
+            function: FunctionCall {
+                name: "skill_view".into(),
+                arguments: r#"{"name":"demo"}"#.into(),
+            },
+            extra_content: None,
+        };
+        let skill_body = serde_json::json!({
+            "success": true,
+            "name": "demo",
+            "content": "S".repeat(tool_result_prune::MIN_RESULT_CHARS + 500)
+        })
+        .to_string();
+        let mut partial = ContextManager::new(200_000);
+        partial.set_tool_result_archive(archive.clone());
+        partial.add_message(Message::user("read skill and logs"));
+        partial.add_message(Message::assistant_with_tool_calls(
+            None,
+            vec![skill_call, terminal_call(1)],
+        ));
+        partial.add_message(Message::tool_result("skill_1", skill_body));
+        partial.add_message(Message::tool_result(
+            "call_1",
+            "L".repeat(tool_result_prune::MIN_RESULT_CHARS + 100),
+        ));
+        for i in 0..tool_result_prune::PROTECT_LAST_N / 2 {
+            partial.add_message(Message::user(format!("q {i}")));
+            partial.add_message(Message::assistant(format!("a {i}")));
+        }
+
+        // Verify warm-cache update and exact originals against oracle.
+        let before_warm = partial.get_messages().to_vec();
+        let warm_before_chars = partial.total_chars();
+        let warm_outcome = partial.prune_tool_results("s-warm", 1);
+        assert_eq!(warm_outcome.pruned, 1);
+        assert!(partial.total_chars() < warm_before_chars);
+        assert_eq!(
+            partial.total_chars(),
+            oracle_total_chars(partial.get_messages())
+        );
+        assert_eq!(
+            partial.pruned_originals(),
+            &[replaced_with_calls(&before_warm, partial.get_messages())]
+        );
+
+        // Verify cold-cache prune (invalidated via get_messages_mut before pruning) stays exact.
+        let mut cold = cm.clone();
+        let _ = cold.get_messages_mut();
+        let before_cold = cold.get_messages().to_vec();
+        let cold_outcome = cold.prune_tool_results("s-cold", 1);
+        assert_eq!(cold_outcome.pruned, 2);
+        assert_eq!(cold.total_chars(), oracle_total_chars(cold.get_messages()));
+        assert_eq!(
+            cold.pruned_originals(),
+            &[replaced_with_calls(&before_cold, cold.get_messages())]
+        );
+    }
 }

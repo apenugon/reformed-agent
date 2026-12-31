@@ -11,10 +11,13 @@
 //! `_build_system_prompt`).
 
 use std::collections::HashSet;
+use std::fmt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use hermes_core::{BudgetConfig, Message, MessageRole};
+use serde::de;
 
 pub mod cache_keep_alive;
 pub mod cache_tier;
@@ -378,6 +381,9 @@ pub struct ContextManager {
     /// Kept apart from `compressed_transcripts`, whose first entry callers
     /// read as the full history before the first compression.
     pruned_originals: Vec<Vec<Message>>,
+    /// Cached total character count across `messages`; invalidated on any
+    /// direct mutable escape or bulk replacement.
+    cached_total_chars: OnceLock<usize>,
 }
 
 /// What one image counts as in the context budget, whatever its file size.
@@ -447,10 +453,302 @@ fn is_valid_image_part(obj: &serde_json::Map<String, serde_json::Value>) -> bool
     }
 }
 
-/// The size of `message`'s content. An attached image is base64 text in the
-/// content, but the model does not read it as text.
-fn content_chars(message: &Message) -> usize {
-    let content = message.content.as_deref().unwrap_or_default();
+const KEY_TYPE: u16 = 1 << 0;
+const KEY_TEXT: u16 = 1 << 1;
+const KEY_IMAGE_URL: u16 = 1 << 2;
+const KEY_URL: u16 = 1 << 3;
+const KEY_DATA: u16 = 1 << 4;
+const KEY_SOURCE: u16 = 1 << 5;
+const KEY_DETAIL: u16 = 1 << 6;
+const KEY_MEDIA_TYPE: u16 = 1 << 7;
+const KEY_MIME_TYPE: u16 = 1 << 8;
+
+const ALLOWED_IMAGE_URL_KEYS: u16 =
+    KEY_TYPE | KEY_IMAGE_URL | KEY_URL | KEY_DETAIL | KEY_MEDIA_TYPE | KEY_MIME_TYPE;
+const ALLOWED_RAW_IMAGE_KEYS: u16 =
+    KEY_TYPE | KEY_DATA | KEY_SOURCE | KEY_MEDIA_TYPE | KEY_MIME_TYPE;
+
+enum FastPartKind {
+    Text,
+    ImageUrl,
+    RawImage,
+}
+
+struct StrMetric {
+    len: usize,
+    non_blank: bool,
+}
+
+struct StrMetricVisitor;
+
+impl de::Visitor<'_> for StrMetricVisitor {
+    type Value = StrMetric;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(StrMetric {
+            len: v.len(),
+            non_blank: !v.trim_start().is_empty(),
+        })
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for StrMetric {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_str(StrMetricVisitor)
+    }
+}
+
+struct ValidImageUrl;
+struct ValidImageUrlVisitor;
+
+impl<'de> de::Visitor<'de> for ValidImageUrlVisitor {
+    type Value = ValidImageUrl;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string or image_url object")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        if v.trim_start().is_empty() {
+            return Err(E::custom("fallback"));
+        }
+        Ok(ValidImageUrl)
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut seen = 0u8;
+        while let Some(key) = map.next_key::<&str>()? {
+            let bit = match key {
+                "url" => 1u8,
+                "detail" => 2u8,
+                _ => return Err(de::Error::custom("fallback")),
+            };
+            if seen & bit != 0 {
+                return Err(de::Error::custom("fallback"));
+            }
+            seen |= bit;
+            let metric: StrMetric = map.next_value()?;
+            let valid = if bit == 1 {
+                metric.non_blank
+            } else {
+                metric.len <= MAX_IMAGE_META_LEN
+            };
+            if !valid {
+                return Err(de::Error::custom("fallback"));
+            }
+        }
+        if seen & 1 == 0 {
+            return Err(de::Error::custom("fallback"));
+        }
+        Ok(ValidImageUrl)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ValidImageUrl {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(ValidImageUrlVisitor)
+    }
+}
+
+struct ValidRawSource;
+struct ValidRawSourceVisitor;
+
+impl<'de> de::Visitor<'de> for ValidRawSourceVisitor {
+    type Value = ValidRawSource;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an image source object")
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut seen = 0u8;
+        while let Some(key) = map.next_key::<&str>()? {
+            let bit = match key {
+                "data" => 1u8,
+                "type" => 2u8,
+                "media_type" => 4u8,
+                "mime_type" => 8u8,
+                _ => return Err(de::Error::custom("fallback")),
+            };
+            if seen & bit != 0 {
+                return Err(de::Error::custom("fallback"));
+            }
+            seen |= bit;
+            let metric: StrMetric = map.next_value()?;
+            let valid = if bit == 1 {
+                metric.non_blank
+            } else {
+                metric.len <= MAX_IMAGE_META_LEN
+            };
+            if !valid {
+                return Err(de::Error::custom("fallback"));
+            }
+        }
+        if seen & 1 == 0 {
+            return Err(de::Error::custom("fallback"));
+        }
+        Ok(ValidRawSource)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ValidRawSource {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(ValidRawSourceVisitor)
+    }
+}
+
+fn part_key_bit(key: &str) -> Option<u16> {
+    match key {
+        "type" => Some(KEY_TYPE),
+        "text" => Some(KEY_TEXT),
+        "image_url" => Some(KEY_IMAGE_URL),
+        "url" => Some(KEY_URL),
+        "data" => Some(KEY_DATA),
+        "source" => Some(KEY_SOURCE),
+        "detail" => Some(KEY_DETAIL),
+        "media_type" => Some(KEY_MEDIA_TYPE),
+        "mime_type" => Some(KEY_MIME_TYPE),
+        _ => None,
+    }
+}
+
+fn finish_fast_part(kind: Option<FastPartKind>, seen: u16, text_len: usize) -> Option<usize> {
+    match kind {
+        Some(FastPartKind::Text) if seen == (KEY_TYPE | KEY_TEXT) => Some(text_len),
+        Some(FastPartKind::ImageUrl)
+            if (seen & !ALLOWED_IMAGE_URL_KEYS) == 0
+                && (seen & (KEY_IMAGE_URL | KEY_URL)).count_ones() == 1 =>
+        {
+            Some(IMAGE_CHARS)
+        }
+        Some(FastPartKind::RawImage)
+            if (seen & !ALLOWED_RAW_IMAGE_KEYS) == 0
+                && (seen & (KEY_DATA | KEY_SOURCE)).count_ones() == 1 =>
+        {
+            Some(IMAGE_CHARS)
+        }
+        _ => None,
+    }
+}
+
+struct FastPart(usize);
+struct FastPartVisitor;
+
+impl<'de> de::Visitor<'de> for FastPartVisitor {
+    type Value = FastPart;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a multimodal part object")
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut seen = 0u16;
+        let mut kind: Option<FastPartKind> = None;
+        let mut text_len = 0usize;
+        while let Some(key) = map.next_key::<&str>()? {
+            let Some(bit) = part_key_bit(key) else {
+                return Err(de::Error::custom("fallback"));
+            };
+            if seen & bit != 0 {
+                return Err(de::Error::custom("fallback"));
+            }
+            seen |= bit;
+            match bit {
+                KEY_TYPE => {
+                    kind = match map.next_value::<&str>()? {
+                        "text" => Some(FastPartKind::Text),
+                        "image_url" | "input_image" => Some(FastPartKind::ImageUrl),
+                        "image" => Some(FastPartKind::RawImage),
+                        _ => return Err(de::Error::custom("fallback")),
+                    };
+                }
+                KEY_TEXT => text_len = map.next_value::<StrMetric>()?.len,
+                KEY_IMAGE_URL => {
+                    let _: ValidImageUrl = map.next_value()?;
+                }
+                KEY_URL | KEY_DATA => {
+                    if !map.next_value::<StrMetric>()?.non_blank {
+                        return Err(de::Error::custom("fallback"));
+                    }
+                }
+                KEY_SOURCE => {
+                    let _: ValidRawSource = map.next_value()?;
+                }
+                _ => {
+                    if map.next_value::<StrMetric>()?.len > MAX_IMAGE_META_LEN {
+                        return Err(de::Error::custom("fallback"));
+                    }
+                }
+            }
+        }
+        finish_fast_part(kind, seen, text_len)
+            .map(FastPart)
+            .ok_or_else(|| de::Error::custom("fallback"))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for FastPart {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(FastPartVisitor)
+    }
+}
+
+struct FastParts(usize);
+struct FastPartsVisitor;
+
+impl<'de> de::Visitor<'de> for FastPartsVisitor {
+    type Value = FastParts;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a non-empty multimodal parts array")
+    }
+
+    fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut total = 0usize;
+        let mut count = 0usize;
+        while let Some(FastPart(chars)) = seq.next_element()? {
+            total += chars;
+            count += 1;
+        }
+        if count == 0 {
+            return Err(de::Error::custom("fallback"));
+        }
+        Ok(FastParts(total))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for FastParts {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_seq(FastPartsVisitor)
+    }
+}
+
+/// Zero-allocation fast path for standard multimodal part arrays (valid text
+/// and image parts without duplicate or unexpected keys). Returns `None` for
+/// malformed, empty, or non-standard payloads so the caller falls back to the
+/// canonical `serde_json::Value` calculation.
+fn fast_multimodal_chars(payload: &str) -> Option<usize> {
+    serde_json::from_str::<FastParts>(payload)
+        .ok()
+        .map(|parts| parts.0)
+}
+
+/// The size of a message's content string. An attached image is base64 text in
+/// the content, but the model does not read it as text.
+fn content_chars_str(content: &str) -> usize {
+    let Some(payload) = content
+        .trim_start()
+        .strip_prefix(crate::provider::ACP_MULTIMODAL_PREFIX)
+    else {
+        return content.len();
+    };
+    if let Some(chars) = fast_multimodal_chars(payload.trim_end()) {
+        return chars;
+    }
     let Some(parts) = crate::provider::parse_acp_multimodal_parts(content) else {
         return content.len();
     };
@@ -478,26 +776,68 @@ fn message_chars(message: &Message) -> usize {
         .flatten()
         .map(|call| call.function.arguments.len())
         .sum();
-    content_chars(message) + args
+    content_chars_str(message.content.as_deref().unwrap_or_default()) + args
 }
 
-/// The tool results `after` replaced, each after a copy of the assistant
+fn prunable_range_end(history: &[Message], turn_start: usize) -> usize {
+    let mut end = history
+        .len()
+        .saturating_sub(tool_result_prune::PROTECT_LAST_N)
+        .min(turn_start);
+    while end > 0 && history[end].role == MessageRole::Tool {
+        end -= 1;
+    }
+    end
+}
+
+fn prunable_candidate(message: &Message) -> Option<(&str, usize)> {
+    if message.role != MessageRole::Tool {
+        return None;
+    }
+    let body = message.content.as_deref()?;
+    if body.len() < tool_result_prune::MIN_RESULT_CHARS
+        || tool_result_prune::has_archive_pointer(body)
+    {
+        return None;
+    }
+    let chars = body.chars().count();
+    (chars >= tool_result_prune::MIN_RESULT_CHARS).then_some((body, chars))
+}
+
+fn has_prunable_candidates(history: &[Message], end: usize, min_reclaim_chars: usize) -> bool {
+    let mut upper_bound = 0usize;
+    for message in &history[..end] {
+        if let Some((_, chars)) = prunable_candidate(message) {
+            upper_bound = upper_bound.saturating_add(chars);
+            if upper_bound >= min_reclaim_chars {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The tool results replaced by pruning, each after a copy of the assistant
 /// message that called it, trimmed to the calls whose results were replaced.
-fn replaced_with_calls(before: &[Message], after: &[Message]) -> Vec<Message> {
+fn build_pruned_originals(
+    messages: &[Message],
+    replaced: impl IntoIterator<Item = (usize, Option<String>)>,
+) -> Vec<Message> {
     let mut out: Vec<Message> = Vec::new();
+    let mut scan = 0usize;
     let mut caller: Option<usize> = None;
     let mut caller_in_out: Option<usize> = None;
-    for (i, (old, new)) in before.iter().zip(after).enumerate() {
-        if old.role == MessageRole::Assistant && old.tool_calls.is_some() {
-            caller = Some(i);
-            caller_in_out = None;
-            continue;
-        }
-        if old.role != MessageRole::Tool || old.content == new.content {
-            continue;
+    for (idx, old_content) in replaced {
+        while scan < idx {
+            if messages[scan].role == MessageRole::Assistant && messages[scan].tool_calls.is_some()
+            {
+                caller = Some(scan);
+                caller_in_out = None;
+            }
+            scan += 1;
         }
         if let (Some(c), None) = (caller, caller_in_out) {
-            let mut call = before[c].clone();
+            let mut call = messages[c].clone();
             if let Some(calls) = call.tool_calls.as_mut() {
                 calls.clear();
             }
@@ -505,8 +845,8 @@ fn replaced_with_calls(before: &[Message], after: &[Message]) -> Vec<Message> {
             out.push(call);
         }
         if let (Some(c), Some(at)) = (caller, caller_in_out) {
-            let wanted = old.tool_call_id.as_deref();
-            let made = before[c]
+            let wanted = messages[idx].tool_call_id.as_deref();
+            let made = messages[c]
                 .tool_calls
                 .iter()
                 .flatten()
@@ -515,24 +855,28 @@ fn replaced_with_calls(before: &[Message], after: &[Message]) -> Vec<Message> {
                 calls.extend(made.cloned());
             }
         }
-        out.push(old.clone());
+        let mut original = messages[idx].clone();
+        original.content = old_content;
+        out.push(original);
     }
     out
+}
+
+#[cfg(test)]
+fn replaced_with_calls(before: &[Message], after: &[Message]) -> Vec<Message> {
+    let replaced = before
+        .iter()
+        .zip(after)
+        .enumerate()
+        .filter(|(_, (old, new))| old.role == MessageRole::Tool && old.content != new.content)
+        .map(|(idx, (old, _))| (idx, old.content.clone()));
+    build_pruned_originals(before, replaced)
 }
 
 impl ContextManager {
     /// Create a new context manager with a character budget.
     pub fn new(max_context_chars: usize) -> Self {
-        Self {
-            messages: Vec::new(),
-            max_context_chars,
-            compressor: ContextCompressor::default(),
-            compressed_transcripts: Vec::new(),
-            protected_head: 0,
-            prefill: None,
-            archive_dir: None,
-            pruned_originals: Vec::new(),
-        }
+        Self::with_compressor(max_context_chars, ContextCompressor::default())
     }
 
     /// Create a context manager with default budget (200k chars).
@@ -551,6 +895,7 @@ impl ContextManager {
             prefill: None,
             archive_dir: None,
             pruned_originals: Vec::new(),
+            cached_total_chars: OnceLock::from(0),
         }
     }
 
@@ -564,6 +909,9 @@ impl ContextManager {
 
     /// Add a message to the conversation history.
     pub fn add_message(&mut self, message: Message) {
+        if let Some(total) = self.cached_total_chars.get_mut() {
+            *total += message_chars(&message);
+        }
         self.messages.push(message);
     }
 
@@ -574,6 +922,7 @@ impl ContextManager {
 
     /// Get a mutable reference to the messages.
     pub fn get_messages_mut(&mut self) -> &mut Vec<Message> {
+        let _ = self.cached_total_chars.take();
         &mut self.messages
     }
 
@@ -597,6 +946,10 @@ impl ContextManager {
     /// Older messages are removed from the middle until the total fits.
     pub fn truncate_to_budget(&mut self, budget: &BudgetConfig) {
         let max_chars = budget.max_aggregate_chars.min(self.max_context_chars);
+        let mut current = self.total_chars();
+        if current <= max_chars {
+            return;
+        }
 
         // Identify system messages (to preserve) and the last user message
         let system_end = self
@@ -604,12 +957,15 @@ impl ContextManager {
             .iter()
             .take_while(|m| m.role == MessageRole::System)
             .count();
-
-        // Keep removing oldest non-system messages until we're under budget
-        let mut current = self.total_chars();
-        while current > max_chars && self.messages.len() > system_end + 2 {
-            let removed = self.messages.remove(system_end);
-            current = current.saturating_sub(message_chars(&removed));
+        let max_cut = self.messages.len().saturating_sub(2);
+        let mut cut = system_end;
+        while current > max_chars && cut < max_cut {
+            current = current.saturating_sub(message_chars(&self.messages[cut]));
+            cut += 1;
+        }
+        if cut > system_end {
+            self.messages.drain(system_end..cut);
+            self.cached_total_chars = OnceLock::from(current);
         }
     }
 
@@ -650,6 +1006,7 @@ impl ContextManager {
             let mut compressed = self.messages[..head].to_vec();
             compressed.extend(tail);
             let replaced = std::mem::replace(&mut self.messages, compressed);
+            let _ = self.cached_total_chars.take();
             self.compressed_transcripts.push(replaced);
         }
     }
@@ -670,25 +1027,52 @@ impl ContextManager {
         session_id: &str,
         min_reclaim_chars: usize,
     ) -> tool_result_prune::PruneOutcome {
-        let Some(dir) = self.archive_dir.clone() else {
+        let Some(dir) = self.archive_dir.as_deref() else {
             return tool_result_prune::PruneOutcome::default();
         };
-        let before = self.messages.clone();
         let head = self.protected_head.min(self.messages.len());
-        let history = &mut self.messages[head..];
-        let turn_start = history
+        let turn_start = self.messages[head..]
             .iter()
             .rposition(|m| m.role == MessageRole::User)
-            .unwrap_or(history.len());
+            .unwrap_or(self.messages.len() - head);
+        let end = prunable_range_end(&self.messages[head..], turn_start);
+        if end == 0 || !has_prunable_candidates(&self.messages[head..], end, min_reclaim_chars) {
+            return tool_result_prune::PruneOutcome::default();
+        }
+        let saved_candidates: Vec<(usize, String)> = self.messages[head..head + end]
+            .iter()
+            .enumerate()
+            .filter_map(|(rel_idx, message)| {
+                let (body, _) = prunable_candidate(message)?;
+                Some((head + rel_idx, body.to_owned()))
+            })
+            .collect();
         let outcome = tool_result_prune::prune_tool_results(
-            history,
+            &mut self.messages[head..],
             turn_start,
-            &dir,
+            dir,
             session_id,
             min_reclaim_chars,
         );
         if outcome.pruned > 0 {
-            let originals = replaced_with_calls(&before, &self.messages);
+            let mut old_chars = 0usize;
+            let mut new_chars = 0usize;
+            let mut replaced = Vec::with_capacity(outcome.pruned);
+            for (abs_idx, old_body) in saved_candidates {
+                let new_body = self.messages[abs_idx]
+                    .content
+                    .as_deref()
+                    .unwrap_or_default();
+                if new_body != old_body {
+                    old_chars += content_chars_str(&old_body);
+                    new_chars += content_chars_str(new_body);
+                    replaced.push((abs_idx, Some(old_body)));
+                }
+            }
+            if let Some(total) = self.cached_total_chars.get_mut() {
+                *total = total.saturating_sub(old_chars) + new_chars;
+            }
+            let originals = build_pruned_originals(&self.messages, replaced);
             self.pruned_originals.push(originals);
         }
         outcome
@@ -724,12 +1108,15 @@ impl ContextManager {
         self.messages.clear();
         self.protected_head = 0;
         self.prefill = None;
+        self.cached_total_chars = OnceLock::from(0);
     }
 
     /// Calculate the total character count of all message content and
     /// tool-call arguments, with a fixed estimate for each image.
     pub fn total_chars(&self) -> usize {
-        self.messages.iter().map(message_chars).sum()
+        *self
+            .cached_total_chars
+            .get_or_init(|| self.messages.iter().map(message_chars).sum())
     }
 
     /// Configured maximum context character budget (same units as [`Self::total_chars`]).
