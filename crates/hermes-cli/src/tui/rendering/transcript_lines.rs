@@ -182,18 +182,20 @@ fn split_into_rows(lines: &mut Vec<Line<'static>>, first: usize, width: u16) {
     );
 }
 
-/// The rows of the conversation in a window with `content_width` columns for them.
-pub(in crate::tui) fn build_transcript_lines(
-    messages: &[hermes_core::Message],
+/// The rendered rows of the committed history messages (excluding the live
+/// streaming buffer and empty-conversation placeholder), along with the count
+/// of renderable non-system messages.
+pub(in crate::tui) fn build_history_lines<'a>(
+    messages: impl IntoIterator<Item = &'a hermes_core::Message>,
     state: &mut TuiState,
     styles: &crate::theme::ResolvedStyles,
     colors: &crate::theme::RatatuiColors,
     content_width: u16,
-) -> Vec<Line<'static>> {
+) -> (Vec<Line<'static>>, usize) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut rendered_messages = 0usize;
 
-    for (msg_idx, msg) in messages.iter().enumerate() {
+    for (msg_idx, msg) in messages.into_iter().enumerate() {
         append_transcript_message_lines(
             &mut lines,
             msg,
@@ -206,10 +208,21 @@ pub(in crate::tui) fn build_transcript_lines(
         );
     }
 
-    let first_line = lines.len();
-    // Streaming buffer (partial assistant response)
-    if !state.stream_buffer.is_empty() {
-        if !lines.is_empty() {
+    (lines, rendered_messages)
+}
+
+/// The rendered rows of the active streaming response, or the empty-chat
+/// placeholder when neither committed history nor a streaming reply is present.
+pub(in crate::tui) fn build_stream_or_placeholder_lines(
+    stream_buffer: &str,
+    has_history_lines: bool,
+    styles: &crate::theme::ResolvedStyles,
+    colors: &crate::theme::RatatuiColors,
+    content_width: u16,
+) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if !stream_buffer.is_empty() {
+        if has_history_lines {
             lines.push(Line::from(String::new()));
         }
         lines.push(Line::from(vec![
@@ -220,7 +233,7 @@ pub(in crate::tui) fn build_transcript_lines(
             ),
         ]));
         // A running reply can end in the middle of a terminal code.
-        let arrived = &state.stream_buffer[..unfinished_escape_at(&state.stream_buffer)];
+        let arrived = &stream_buffer[..unfinished_escape_at(stream_buffer)];
         let stream_lines = render_assistant_markdown_lines(arrived, styles, colors);
         lines.extend(tail_render_lines_with_notice(
             stream_lines,
@@ -240,9 +253,7 @@ pub(in crate::tui) fn build_transcript_lines(
                 .fg(colors.status_bar_dim)
                 .bg(colors.background),
         )]));
-    }
-
-    if lines.is_empty() {
+    } else if !has_history_lines {
         let title = Style::default()
             .fg(colors.status_bar_text)
             .bg(colors.background)
@@ -260,7 +271,30 @@ pub(in crate::tui) fn build_transcript_lines(
                 .bg(colors.background)
                 .add_modifier(Modifier::ITALIC),
         )]));
+    } else {
+        return lines;
     }
-    split_into_rows(&mut lines, first_line, content_width);
+    split_into_rows(&mut lines, 0, content_width);
+    lines
+}
+
+/// The rows of the conversation in a window with `content_width` columns for them.
+#[cfg(test)]
+pub(in crate::tui) fn build_transcript_lines(
+    messages: &[hermes_core::Message],
+    state: &mut TuiState,
+    styles: &crate::theme::ResolvedStyles,
+    colors: &crate::theme::RatatuiColors,
+    content_width: u16,
+) -> Vec<Line<'static>> {
+    let (mut lines, _) = build_history_lines(messages, state, styles, colors, content_width);
+    let tail = build_stream_or_placeholder_lines(
+        &state.stream_buffer,
+        !lines.is_empty(),
+        styles,
+        colors,
+        content_width,
+    );
+    lines.extend(tail);
     lines
 }

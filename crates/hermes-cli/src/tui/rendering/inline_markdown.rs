@@ -819,57 +819,152 @@ pub(super) fn table_cells(line: &str) -> Vec<String> {
     cells
 }
 
-pub(in crate::tui) fn message_fingerprint(msg: &hermes_core::Message) -> u64 {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    let role_tag = match msg.role {
-        hermes_core::MessageRole::System => "system",
-        hermes_core::MessageRole::User => "user",
-        hermes_core::MessageRole::Assistant => "assistant",
-        hermes_core::MessageRole::Tool => "tool",
-    };
-    role_tag.hash(&mut hasher);
-    msg.content.hash(&mut hasher);
-    msg.tool_call_id.hash(&mut hasher);
-    msg.reasoning_content.hash(&mut hasher);
-    if let Some(calls) = msg.tool_calls.as_ref() {
-        for tc in calls {
-            tc.id.hash(&mut hasher);
-            tc.function.name.hash(&mut hasher);
-            tc.function.arguments.hash(&mut hasher);
+#[derive(Clone, Copy)]
+struct FastHasher {
+    state: u64,
+}
+
+impl FastHasher {
+    const SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+    const MULTIPLIER: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn new() -> Self {
+        Self { state: Self::SEED }
+    }
+
+    #[inline]
+    fn mix_u64(&mut self, word: u64) {
+        self.state = (self.state.rotate_left(5) ^ word).wrapping_mul(Self::MULTIPLIER);
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        self.mix_u64(bytes.len() as u64);
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.mix_u64(u64::from_le_bytes(chunk));
         }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.mix_u64(u64::from_le_bytes(tail));
+        }
+    }
+
+    #[inline]
+    fn write_opt_str(&mut self, value: Option<&str>) {
+        match value {
+            Some(text) => {
+                self.mix_u64(1);
+                self.write_bytes(text.as_bytes());
+            }
+            None => self.mix_u64(0),
+        }
+    }
+
+    #[inline]
+    fn finish(self) -> u64 {
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+}
+
+fn hash_expanded_tool_cards(hasher: &mut FastHasher, expanded: &HashSet<String>) {
+    hasher.mix_u64(expanded.len() as u64);
+    if expanded.is_empty() {
+        return;
+    }
+    if expanded.len() == 1 {
+        if let Some(key) = expanded.iter().next() {
+            hasher.write_bytes(key.as_bytes());
+        }
+        return;
+    }
+    let mut keys: Vec<&str> = expanded.iter().map(String::as_str).collect();
+    keys.sort_unstable();
+    for key in keys {
+        hasher.write_bytes(key.as_bytes());
+    }
+}
+
+pub(in crate::tui) fn message_fingerprint(msg: &hermes_core::Message) -> u64 {
+    let mut hasher = FastHasher::new();
+    let role_tag = match msg.role {
+        hermes_core::MessageRole::System => 1,
+        hermes_core::MessageRole::User => 2,
+        hermes_core::MessageRole::Assistant => 3,
+        hermes_core::MessageRole::Tool => 4,
+    };
+    hasher.mix_u64(role_tag);
+    hasher.write_opt_str(msg.content.as_deref());
+    hasher.write_opt_str(msg.tool_call_id.as_deref());
+    hasher.write_opt_str(msg.reasoning_content.as_deref());
+    match msg.tool_calls.as_ref() {
+        Some(calls) => {
+            hasher.mix_u64(1);
+            hasher.mix_u64(calls.len() as u64);
+            for tc in calls {
+                hasher.write_bytes(tc.id.as_bytes());
+                hasher.write_bytes(tc.function.name.as_bytes());
+                hasher.write_bytes(tc.function.arguments.as_bytes());
+            }
+        }
+        None => hasher.mix_u64(0),
     }
     hasher.finish()
 }
 
+pub(super) fn history_style_fingerprint(state: &TuiState, width: u16) -> u64 {
+    let mut hasher = FastHasher::new();
+    hasher.mix_u64(u64::from(width));
+    hasher.mix_u64(u64::from(state.show_timestamps));
+    let density_tag = match state.view_density {
+        ViewDensity::Compact => 1,
+        ViewDensity::Detailed => 2,
+    };
+    hasher.mix_u64(density_tag);
+    hash_expanded_tool_cards(&mut hasher, &state.expanded_tool_cards);
+    hasher.finish()
+}
+
+pub(super) fn history_fingerprint_for_app(app: &App, history_style_fp: u64) -> (u64, usize) {
+    let mut hasher = FastHasher::new();
+    hasher.mix_u64(history_style_fp);
+    let mut count = 0usize;
+    app.for_each_transcript_message(|msg| {
+        hasher.mix_u64(message_fingerprint(msg));
+        count += 1;
+    });
+    hasher.mix_u64(count as u64);
+    (hasher.finish(), count)
+}
+
+pub(super) fn stream_buffer_fingerprint(stream_buffer: &str) -> u64 {
+    let mut hasher = FastHasher::new();
+    hasher.write_bytes(stream_buffer.as_bytes());
+    hasher.finish()
+}
+
+#[cfg(test)]
 pub(in crate::tui) fn transcript_fingerprint(
     messages: &[hermes_core::Message],
     state: &TuiState,
     width: u16,
 ) -> u64 {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    width.hash(&mut hasher);
-    state.stream_buffer.hash(&mut hasher);
-    state.show_timestamps.hash(&mut hasher);
-    state.view_density.hash(&mut hasher);
-    let mut expanded = state.expanded_tool_cards.iter().collect::<Vec<_>>();
-    expanded.sort();
-    for key in expanded {
-        key.hash(&mut hasher);
-    }
+    let mut hasher = FastHasher::new();
+    hasher.mix_u64(history_style_fingerprint(state, width));
+    hasher.mix_u64(stream_buffer_fingerprint(&state.stream_buffer));
     for msg in messages {
-        message_fingerprint(msg).hash(&mut hasher);
+        hasher.mix_u64(message_fingerprint(msg));
     }
+    hasher.mix_u64(messages.len() as u64);
     hasher.finish()
 }
 
-pub(super) fn transcript_message_fingerprints(messages: &[hermes_core::Message]) -> Vec<u64> {
-    messages.iter().map(message_fingerprint).collect()
-}
-
+#[cfg(test)]
 pub(in crate::tui) fn count_renderable_messages(messages: &[hermes_core::Message]) -> usize {
     messages
         .iter()
