@@ -113,22 +113,23 @@ fn lock_acquired(result: Result<(), TryLockError>) -> Result<bool, CronError> {
     }
 }
 
+fn open_and_try_lock_sync(dir: &Path, path: &Path) -> Result<(File, bool), CronError> {
+    let file = match open_lock_sync(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(dir).map_err(storage_error)?;
+            open_lock_sync(path).map_err(storage_error)?
+        }
+        Err(err) => return Err(storage_error(err)),
+    };
+    let locked = lock_acquired(file.try_lock())?;
+    Ok((file, locked))
+}
+
 async fn lock_file(dir: &Path, name: &str) -> Result<File, CronError> {
     let dir = dir.to_path_buf();
     let path = dir.join(name);
-    let (file, locked) = run_blocking_lock(move || {
-        let file = match open_lock_sync(&path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir_all(&dir).map_err(storage_error)?;
-                open_lock_sync(&path).map_err(storage_error)?
-            }
-            Err(err) => return Err(storage_error(err)),
-        };
-        let locked = lock_acquired(file.try_lock())?;
-        Ok((file, locked))
-    })
-    .await?;
+    let (file, locked) = run_blocking_lock(move || open_and_try_lock_sync(&dir, &path)).await?;
     if !locked {
         while !lock_acquired(file.try_lock())? {
             tokio::time::sleep(Duration::from_millis(5)).await;

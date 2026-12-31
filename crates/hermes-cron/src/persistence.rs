@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use rusqlite::TransactionBehavior;
-#[cfg(any(unix, test))]
+#[cfg(test)]
 use tokio::fs;
 use tokio::sync::Mutex;
 
