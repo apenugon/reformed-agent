@@ -401,6 +401,7 @@ function switchView(targetView) {
     }
   }
   applyTranscriptScroll();
+  if (targetView === "workspace") flushPendingDeltaRender();
 
   const navButtons = document.querySelectorAll(".nav-btn");
   for (const btn of navButtons) {
@@ -580,16 +581,138 @@ function renderBlock(block) {
   }
 }
 
-function renderBlocksInto(container, blocks) {
-  container.replaceChildren();
-  const fragment = document.createDocumentFragment();
-  for (const block of blocks) {
-    const node = renderBlock(block);
-    if (node) {
-      fragment.appendChild(node);
+const renderedBlocks = new WeakMap();
+
+function sameInlineList(a, b) {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (!sameInline(a[i], b[i])) return false;
+  }
+  return true;
+}
+
+function sameInline(a, b) {
+  if (a === b) return true;
+  if (a.kind !== b.kind) return false;
+  switch (a.kind) {
+    case "text":
+    case "code":
+      return a.text === b.text;
+    case "strong":
+    case "emphasis":
+      return sameInlineList(a.children, b.children);
+    case "link":
+      return a.href === b.href && sameInlineList(a.children, b.children);
+    default:
+      return true;
+  }
+}
+
+function sameListBlock(a, b) {
+  if (Boolean(a.ordered) !== Boolean(b.ordered) || a.start !== b.start || a.items.length !== b.items.length) {
+    return false;
+  }
+  for (let i = 0; i < a.items.length; i += 1) {
+    if (!sameInlineList(a.items[i], b.items[i])) return false;
+  }
+  return true;
+}
+
+function sameTableBlock(a, b) {
+  if (a.headers.length !== b.headers.length || a.rows.length !== b.rows.length) return false;
+  for (let i = 0; i < a.headers.length; i += 1) {
+    if (!sameInlineList(a.headers[i], b.headers[i])) return false;
+  }
+  for (let r = 0; r < a.rows.length; r += 1) {
+    const rowA = a.rows[r];
+    const rowB = b.rows[r];
+    if (rowA.length !== rowB.length) return false;
+    for (let c = 0; c < rowA.length; c += 1) {
+      if (!sameInlineList(rowA[c], rowB[c])) return false;
     }
   }
-  container.appendChild(fragment);
+  return true;
+}
+
+function sameBlock(a, b) {
+  if (a === b) return true;
+  if (a.kind !== b.kind) return false;
+  switch (a.kind) {
+    case "heading":
+      return a.level === b.level && sameInlineList(a.children, b.children);
+    case "paragraph":
+    case "blockquote":
+      return sameInlineList(a.children, b.children);
+    case "code_block":
+      return a.language === b.language && a.code === b.code;
+    case "list":
+      return sameListBlock(a, b);
+    case "table":
+      return sameTableBlock(a, b);
+    default:
+      return true;
+  }
+}
+
+function updateBlockInPlace(prevBlock, nextBlock, node) {
+  if (!node || prevBlock.kind !== nextBlock.kind) return false;
+  if (nextBlock.kind === "code_block" && prevBlock.language === nextBlock.language) {
+    node.firstElementChild.textContent = nextBlock.code;
+    return true;
+  }
+  if (
+    nextBlock.kind === "paragraph" &&
+    prevBlock.children.length === 1 &&
+    nextBlock.children.length === 1 &&
+    prevBlock.children[0].kind === "text" &&
+    nextBlock.children[0].kind === "text"
+  ) {
+    node.textContent = nextBlock.children[0].text;
+    return true;
+  }
+  return false;
+}
+
+function appendRenderedBlocks(container, blocks, fromIndex, nodes) {
+  const fragment = document.createDocumentFragment();
+  for (let i = fromIndex; i < blocks.length; i += 1) {
+    const node = renderBlock(blocks[i]);
+    nodes.push(node);
+    if (node) fragment.appendChild(node);
+  }
+  if (fragment.childNodes.length > 0) container.appendChild(fragment);
+}
+
+function renderBlocksInto(container, blocks) {
+  const prev = renderedBlocks.get(container);
+  if (!prev) {
+    container.replaceChildren();
+    const nodes = [];
+    appendRenderedBlocks(container, blocks, 0, nodes);
+    renderedBlocks.set(container, { blocks, nodes });
+    return;
+  }
+  let prefix = 0;
+  const shared = Math.min(prev.blocks.length, blocks.length);
+  while (prefix < shared && sameBlock(prev.blocks[prefix], blocks[prefix])) {
+    prefix += 1;
+  }
+  const sameLength = prefix === prev.blocks.length && prefix === blocks.length;
+  const patchedTail =
+    prefix === prev.blocks.length - 1 &&
+    prefix === blocks.length - 1 &&
+    updateBlockInPlace(prev.blocks[prefix], blocks[prefix], prev.nodes[prefix]);
+  if (sameLength || patchedTail) {
+    prev.blocks = blocks;
+    return;
+  }
+  for (let i = prefix; i < prev.nodes.length; i += 1) {
+    prev.nodes[i]?.remove();
+  }
+  const nodes = prev.nodes.slice(0, prefix);
+  appendRenderedBlocks(container, blocks, prefix, nodes);
+  renderedBlocks.set(container, { blocks, nodes });
 }
 
 function formatOnboardingReason(reason) {
@@ -799,15 +922,208 @@ function renderSessionPagination() {
   }
 }
 
+const MAX_STARTED_LABELS = 1024;
+const startedDateFormat = new Intl.DateTimeFormat("en-AU", {
+  day: "numeric",
+  month: "short",
+  year: "numeric",
+});
+const startedLabels = new Map();
+const sessionRows = new Map();
+let renderedSessionRows = [];
+
 // `startedAt` is in seconds, or 0 when the gateway does not know it.
 function startedLabel(startedAt) {
   if (!startedAt) return "";
-  const date = new Date(startedAt * 1000).toLocaleDateString("en-AU", {
-    day: "numeric",
-    month: "short",
-    year: "numeric",
+  const date = new Date(startedAt * 1000);
+  const dayKey = (date.getFullYear() * 12 + date.getMonth()) * 32 + date.getDate();
+  let label = startedLabels.get(dayKey);
+  if (label === undefined) {
+    if (startedLabels.size >= MAX_STARTED_LABELS) startedLabels.clear();
+    label = `Started ${startedDateFormat.format(date)}`;
+    startedLabels.set(dayKey, label);
+  }
+  return label;
+}
+
+function createSessionRow(id) {
+  const li = document.createElement("li");
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "session-item";
+  btn.dataset.sessionId = id;
+
+  const headSpan = document.createElement("span");
+  headSpan.className = "session-item-head";
+  const titleSpan = document.createElement("span");
+  titleSpan.className = "session-item-title";
+  headSpan.appendChild(titleSpan);
+
+  const metaSpan = document.createElement("span");
+  metaSpan.className = "session-item-meta tabular";
+
+  btn.appendChild(headSpan);
+  btn.appendChild(metaSpan);
+  btn.addEventListener("click", () => {
+    void handleSelectSession(id);
   });
-  return `Started ${date}`;
+  li.appendChild(btn);
+  return {
+    id,
+    li,
+    btn,
+    headSpan,
+    titleSpan,
+    metaSpan,
+    badge: null,
+    previewSpan: null,
+    title: "",
+    meta: "",
+    startedAt: -1,
+    source: undefined,
+    active: false,
+    replying: false,
+    showPreview: false,
+    preview: "",
+  };
+}
+
+function syncSessionBadge(row, replying) {
+  if (row.replying === replying) return;
+  if (replying) {
+    const badge = document.createElement("span");
+    badge.className = "badge";
+    setBadge(badge, "Replying", "badge-external");
+    row.headSpan.appendChild(badge);
+    row.badge = badge;
+  } else {
+    row.badge.remove();
+    row.badge = null;
+  }
+  row.replying = replying;
+}
+
+function syncSessionPreview(row, preview, showPreview) {
+  if (row.showPreview === showPreview && (!showPreview || row.preview === preview)) return;
+  if (showPreview) {
+    if (!row.previewSpan) {
+      const previewSpan = document.createElement("span");
+      previewSpan.className = "session-item-meta";
+      row.btn.insertBefore(previewSpan, row.metaSpan);
+      row.previewSpan = previewSpan;
+    }
+    row.previewSpan.textContent = preview;
+  } else if (row.previewSpan) {
+    row.previewSpan.remove();
+    row.previewSpan = null;
+  }
+  row.showPreview = showPreview;
+  row.preview = preview;
+}
+
+function updateSessionRow(row, session, title, active, replying, showPreview) {
+  if (row.active !== active) {
+    if (active) row.btn.setAttribute("aria-current", "true");
+    else row.btn.removeAttribute("aria-current");
+    row.active = active;
+  }
+  if (row.title !== title) {
+    row.titleSpan.textContent = title;
+    row.title = title;
+  }
+  syncSessionBadge(row, replying);
+  syncSessionPreview(row, session.preview, showPreview);
+  if (row.startedAt !== session.started_at || row.source !== session.source) {
+    const meta = [startedLabel(session.started_at), session.source].filter(Boolean).join(", ");
+    if (row.meta !== meta) {
+      row.metaSpan.textContent = meta;
+      row.meta = meta;
+    }
+    row.startedAt = session.started_at;
+    row.source = session.source;
+  }
+}
+
+function syncSessionRow(row, session, words, focusedId) {
+  const title = sessionName(session);
+  updateSessionRow(
+    row,
+    session,
+    title,
+    session.id === appState.activeSessionId,
+    appState.replyingChats.has(session.id),
+    words.length > 0 && !hasEvery(words, title)
+  );
+  return session.id === focusedId ? row.btn : null;
+}
+
+function sameSessionOrder(shown) {
+  if (renderedSessionRows.length !== shown.length) return false;
+  for (let i = 0; i < shown.length; i += 1) {
+    if (renderedSessionRows[i].id !== shown[i].id) return false;
+  }
+  return true;
+}
+
+function appendInitialSessionRows(listEl, shown, words, focusedId, fallbackFocus) {
+  let focusTarget = fallbackFocus;
+  const nextRows = [];
+  const fragment = document.createDocumentFragment();
+  for (const session of shown) {
+    const row = createSessionRow(session.id);
+    focusTarget = syncSessionRow(row, session, words, focusedId) ?? focusTarget;
+    sessionRows.set(session.id, row);
+    nextRows.push(row);
+    fragment.appendChild(row.li);
+  }
+  if (nextRows.length > 0) listEl.appendChild(fragment);
+  renderedSessionRows = nextRows;
+  return focusTarget;
+}
+
+function reorderSessionRows(listEl, shown, remaining, words, focusedId, fallbackFocus) {
+  let focusTarget = fallbackFocus;
+  const nextRows = [];
+  const placed = new Set();
+  let remIndex = 0;
+  for (const session of shown) {
+    let row = sessionRows.get(session.id);
+    if (!row) {
+      row = createSessionRow(session.id);
+      sessionRows.set(session.id, row);
+    }
+    focusTarget = syncSessionRow(row, session, words, focusedId) ?? focusTarget;
+    while (remIndex < remaining.length && placed.has(remaining[remIndex])) remIndex += 1;
+    const cursor = remaining[remIndex]?.li ?? null;
+    if (row.li === cursor) remIndex += 1;
+    else listEl.insertBefore(row.li, cursor);
+    placed.add(row);
+    nextRows.push(row);
+  }
+  renderedSessionRows = nextRows;
+  return focusTarget;
+}
+
+function reconcileSessionRows(listEl, shown, words, focusedId, fallbackFocus) {
+  if (sameSessionOrder(shown)) {
+    let focusTarget = fallbackFocus;
+    for (let i = 0; i < shown.length; i += 1) {
+      focusTarget = syncSessionRow(renderedSessionRows[i], shown[i], words, focusedId) ?? focusTarget;
+    }
+    return focusTarget;
+  }
+  const shownIds = new Set(shown.map(({ id }) => id));
+  for (const [id, row] of sessionRows) {
+    if (!shownIds.has(id)) {
+      row.li.remove();
+      sessionRows.delete(id);
+    }
+  }
+  const remaining = renderedSessionRows.filter((row) => shownIds.has(row.id));
+  if (remaining.length === 0) {
+    return appendInitialSessionRows(listEl, shown, words, focusedId, fallbackFocus);
+  }
+  return reorderSessionRows(listEl, shown, remaining, words, focusedId, fallbackFocus);
 }
 
 function renderSessionSidebar() {
@@ -820,14 +1136,18 @@ function renderSessionSidebar() {
   if (!listEl) return;
 
   if (countEl) {
-    countEl.textContent =
+    const countText =
       formatCount(appState.sessions.length) + (appState.sessionsNextOffset === null ? "" : "+");
+    if (countEl.textContent !== countText) countEl.textContent = countText;
   }
 
   const words = searchWords();
-  const matches = appState.sessions.filter((session) =>
-    hasEvery(words, `${sessionName(session)}\n${session.preview}`)
-  );
+  const matches =
+    words.length === 0
+      ? appState.sessions
+      : appState.sessions.filter((session) =>
+          hasEvery(words, `${sessionName(session)}\n${session.preview}`)
+        );
   const statusEl = document.getElementById("sessions-search-status");
   const status = words.length > 0 ? searchStatus(matches.length) : "";
   // Writing the same words again could make a screen reader repeat them.
@@ -835,63 +1155,22 @@ function renderSessionSidebar() {
   findEl.hidden = appState.sessions.length === 0;
   if (emptyEl) emptyEl.hidden = !findEl.hidden || appState.sessionsRefreshing;
 
-  // The row that has the focus is replaced, so give the focus to the same chat's new row.
+  // Keep focus on the same chat when rows move, or move it to the nearest control if removed.
   const focusedId = listEl.contains(document.activeElement)
     ? document.activeElement.dataset.sessionId
     : null;
-  let focusTarget = findEl.hidden ? document.getElementById("new-chat-btn") : searchEl;
+  const fallbackFocus = findEl.hidden ? document.getElementById("new-chat-btn") : searchEl;
   const limit = words.length > 0 ? SESSION_PAGE_SIZE : appState.sessionsShown;
-  const fragment = document.createDocumentFragment();
   // An open chat that is older than the rows shown comes after them.
-  const shown = matches.filter(({ id }, at) => at < limit || id === appState.activeSessionId);
-  for (const session of shown) {
-    const li = document.createElement("li");
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "session-item";
-    btn.dataset.sessionId = session.id;
-    if (session.id === focusedId) focusTarget = btn;
-    if (session.id === appState.activeSessionId) {
-      btn.setAttribute("aria-current", "true");
-    }
-
-    const titleSpan = document.createElement("span");
-    titleSpan.className = "session-item-title";
-    titleSpan.textContent = sessionName(session);
-
-    const metaSpan = document.createElement("span");
-    metaSpan.className = "session-item-meta tabular";
-    metaSpan.textContent = [startedLabel(session.started_at), session.source]
-      .filter(Boolean)
-      .join(", ");
-
-    const headSpan = document.createElement("span");
-    headSpan.className = "session-item-head";
-    headSpan.appendChild(titleSpan);
-    if (appState.replyingChats.has(session.id)) {
-      const badge = document.createElement("span");
-      badge.className = "badge";
-      setBadge(badge, "Replying", "badge-external");
-      headSpan.appendChild(badge);
-    }
-
-    btn.appendChild(headSpan);
-    if (!hasEvery(words, titleSpan.textContent)) {
-      const previewSpan = document.createElement("span");
-      previewSpan.className = "session-item-meta";
-      previewSpan.textContent = session.preview;
-      btn.appendChild(previewSpan);
-    }
-    btn.appendChild(metaSpan);
-    btn.addEventListener("click", () => {
-      void handleSelectSession(session.id);
-    });
-    li.appendChild(btn);
-    fragment.appendChild(li);
-  }
-  listEl.replaceChildren(fragment);
+  const shown =
+    limit >= matches.length
+      ? matches
+      : matches.filter(({ id }, at) => at < limit || id === appState.activeSessionId);
+  const focusTarget = reconcileSessionRows(listEl, shown, words, focusedId, fallbackFocus);
   // Scrolling to the row would take the reader away from the reply.
-  if (focusedId !== null) focusTarget.focus({ preventScroll: true });
+  if (focusedId !== null && document.activeElement !== focusTarget) {
+    focusTarget.focus({ preventScroll: true });
+  }
   renderSessionPagination();
 }
 
@@ -1152,39 +1431,57 @@ function messageStatusLabel({ role, status }, ended) {
   return role === "user" ? "May not have been sent" : "Failed";
 }
 
+const toolCallLists = new WeakMap();
+
+function createToolCallRow(call, label) {
+  const item = document.createElement("li");
+  const lines = [
+    `${call.name}: ${label}`,
+    call.context,
+    call.result && `Result: ${call.result}`,
+  ];
+  for (const text of lines.filter(Boolean)) {
+    const line = document.createElement("p");
+    line.textContent = text;
+    item.append(line);
+  }
+  return item;
+}
+
 function renderToolCalls(msg) {
-  let details = msg.el.querySelector(".tool-calls");
-  if (!details) {
-    details = document.createElement("details");
+  let state = toolCallLists.get(msg.el);
+  if (!state) {
+    const details = document.createElement("details");
     details.className = "tool-calls";
     details.setAttribute("aria-live", "off");
-    details.append(document.createElement("summary"), document.createElement("ol"));
+    const summary = document.createElement("summary");
+    const list = document.createElement("ol");
+    details.append(summary, list);
     // The next piece of a reply must not scroll past a list that was just opened.
     details.addEventListener("toggle", () => readTranscriptScroll(true));
     msg.el.append(details);
+    state = { summary, list, rows: [] };
+    toolCallLists.set(msg.el, state);
   }
   const calls = msg.toolCalls;
-  const [summary, list] = details.children;
-  const failed = calls.filter(({ state }) => state === "failed").length;
-  summary.textContent =
+  let failed = 0;
+  for (const call of calls) {
+    if (call.state === "failed") failed += 1;
+  }
+  const summaryText =
     `Tool calls: ${calls.length < MAX_TOOL_CALLS ? "" : "first "}${calls.length}` +
     (failed ? `, ${failed} failed` : "");
-  for (const [index, call] of calls.entries()) {
-    const item = document.createElement("li");
-    const lines = [
-      `${call.name}: ${toolCallLabel(msg, call)}`,
-      call.context,
-      call.result && `Result: ${call.result}`,
-    ];
-    for (const text of lines.filter(Boolean)) {
-      const line = document.createElement("p");
-      line.textContent = text;
-      item.append(line);
-    }
+  if (state.summary.textContent !== summaryText) state.summary.textContent = summaryText;
+  for (let index = 0; index < calls.length; index += 1) {
+    const call = calls[index];
+    const label = toolCallLabel(msg, call);
+    const entry = state.rows[index];
     // Replacing a call that is the same would clear any text selected in it.
-    const shown = list.children[index];
-    if (!shown) list.append(item);
-    else if (!shown.isEqualNode(item)) shown.replaceWith(item);
+    if (entry && entry.call === call && entry.label === label) continue;
+    const item = createToolCallRow(call, label);
+    if (!entry) state.list.append(item);
+    else entry.li.replaceWith(item);
+    state.rows[index] = { li: item, call, label };
   }
 }
 
@@ -1349,13 +1646,135 @@ function takeBackMessage(message) {
   announce("The message is back in the message box.");
 }
 
-function renderTranscript(toEnd = false) {
+let pendingDeltaScheduled = false;
+let pendingDeltaFrame = null;
+let pendingDeltaMsg = null;
+let pendingDeltaToken = 0;
+
+function findMessageById(messageId) {
+  for (let i = appState.messages.length - 1; i >= 0; i -= 1) {
+    if (appState.messages[i].id === messageId) return appState.messages[i];
+  }
+  return undefined;
+}
+
+function cancelPendingDeltaRender() {
+  pendingDeltaToken += 1;
+  pendingDeltaScheduled = false;
+  if (pendingDeltaFrame !== null) {
+    if (typeof window.cancelAnimationFrame === "function") {
+      window.cancelAnimationFrame(pendingDeltaFrame);
+    }
+    pendingDeltaFrame = null;
+  }
+  pendingDeltaMsg = null;
+}
+
+function flushPendingDeltaRender() {
+  const msg = pendingDeltaMsg;
+  if (!msg) return;
+  cancelPendingDeltaRender();
+  renderStreamingMessage(msg);
+}
+
+function canPatchStreamingMessage(msg, drawn, canCopy) {
+  if (!msg.el?.isConnected || canCopy || !msg.drawn) return false;
+  return (
+    msg.drawn[0] === drawn[0] &&
+    msg.drawn[1] === drawn[1] &&
+    msg.drawn[3] === drawn[3] &&
+    msg.drawn[4] === drawn[4]
+  );
+}
+
+function renderPlainStreamingBody(body, text) {
+  renderedBlocks.delete(body);
+  const first = body.firstElementChild;
+  if (first && first.tagName === "P" && body.children.length === 1) {
+    if (first.textContent !== text) first.textContent = text;
+    return;
+  }
+  const p = document.createElement("p");
+  p.textContent = text;
+  body.replaceChildren(p);
+}
+
+function renderStreamingMessage(msg) {
+  const transcriptEl = document.getElementById("chat-transcript");
+  if (!transcriptEl) return;
+  const canCopy = msg.status !== "streaming" || !appState.streaming;
+  const label = messageStatusLabel(msg, canCopy);
+  const drawn = [
+    msg.status,
+    label,
+    msg.content,
+    canCopy,
+    msg.status === "unsent" && appState.gatewayConnected,
+  ];
+  if (!canPatchStreamingMessage(msg, drawn, canCopy)) {
+    renderTranscript(false, { skipSave: true });
+    return;
+  }
+  if (msg.drawn[2] === drawn[2] && msg.drawnBlocks === msg.blocks) return;
+  readTranscriptScroll();
+  msg.drawn = drawn;
+  msg.drawnBlocks = msg.blocks;
+  const body = msg.el.children[1];
+  if (Array.isArray(msg.blocks) && msg.blocks.length > 0) {
+    renderBlocksInto(body, msg.blocks);
+  } else {
+    renderPlainStreamingBody(body, msg.content || "");
+  }
+  applyTranscriptScroll();
+}
+
+function scheduleStreamingRender(target) {
+  if (typeof window.requestAnimationFrame !== "function") {
+    renderStreamingMessage(target);
+    return;
+  }
+  if (pendingDeltaMsg && pendingDeltaMsg !== target) {
+    flushPendingDeltaRender();
+  }
+  pendingDeltaMsg = target;
+  if (pendingDeltaScheduled) return;
+  pendingDeltaScheduled = true;
+  const token = ++pendingDeltaToken;
+  const frameId = window.requestAnimationFrame(() => {
+    if (token !== pendingDeltaToken) return;
+    pendingDeltaScheduled = false;
+    pendingDeltaFrame = null;
+    const msg = pendingDeltaMsg;
+    pendingDeltaMsg = null;
+    if (msg) renderStreamingMessage(msg);
+  });
+  if (pendingDeltaScheduled && typeof frameId === "number") {
+    pendingDeltaFrame = frameId;
+  }
+}
+
+function renderToolCallUpdate(target) {
+  flushPendingDeltaRender();
+  if (!target?.el?.isConnected) {
+    if (target) renderTranscript(false, { skipSave: true });
+    return;
+  }
+  const drawnCalls = [target.toolCalls, target.status, appState.gatewayConnected];
+  if (!target.toolCalls || sameParts(drawnCalls, target.drawnCalls)) return;
+  readTranscriptScroll();
+  target.drawnCalls = drawnCalls;
+  renderToolCalls(target);
+  applyTranscriptScroll();
+}
+
+function renderTranscript(toEnd = false, { skipSave = false } = {}) {
+  cancelPendingDeltaRender();
   const transcriptEl = document.getElementById("chat-transcript");
   const emptyEl = document.getElementById("chat-empty");
   if (!transcriptEl) return;
 
   renderHeading();
-  saveUnsentSoon();
+  if (!skipSave) saveUnsentSoon();
 
   if (toEnd) appState.transcriptTop = Infinity;
   else readTranscriptScroll();
@@ -1384,6 +1803,7 @@ function renderTranscript(toEnd = false) {
     const drawn = [msg.status, label, msg.content, canCopy, msg.status === "unsent" && appState.gatewayConnected];
     if (!article.isConnected || !sameParts(drawn, msg.drawn)) {
       msg.drawn = drawn;
+      msg.drawnBlocks = msg.blocks;
       article.className =
         msg.status === "failed"
           ? `chat-message role-${msg.role} status-failed`
@@ -1428,6 +1848,7 @@ function renderTranscript(toEnd = false) {
         }
       } else {
         article.replaceChildren(head, body);
+        toolCallLists.delete(article);
         transcriptEl.insertBefore(article, transcriptEl.children[index] ?? null);
       }
     }
@@ -1519,7 +1940,7 @@ function addAboveWaiting(message, waits = ["queued", "held", "unsent"]) {
 }
 
 function getOrCreateAssistantMessage(messageId, initialStatus) {
-  const existing = appState.messages.find((m) => m.id === messageId);
+  const existing = findMessageById(messageId);
   if (existing) {
     return existing;
   }
@@ -1555,7 +1976,7 @@ function applyMessageStreamEvent(event, options = {}) {
     case "message_start": {
       getOrCreateAssistantMessage(event.message_id, "streaming");
       updateStreamingControls(true);
-      renderTranscript();
+      renderTranscript(false, { skipSave: true });
       break;
     }
     case "message_delta": {
@@ -1563,8 +1984,8 @@ function applyMessageStreamEvent(event, options = {}) {
       target.content = event.content;
       target.blocks = Array.isArray(event.blocks) ? event.blocks : [];
       target.status = "streaming";
-      updateStreamingControls(true);
-      renderTranscript();
+      if (!appState.streaming) updateStreamingControls(true);
+      scheduleStreamingRender(target);
       break;
     }
     case "tool_call": {
@@ -1572,7 +1993,7 @@ function applyMessageStreamEvent(event, options = {}) {
       // A finish that arrives without its start must not create an empty reply.
       const target = starts
         ? getOrCreateAssistantMessage(event.message_id, "streaming")
-        : appState.messages.find((m) => m.id === event.message_id);
+        : findMessageById(event.message_id);
       const known = target?.toolCalls?.find((call) => call.tool_id === event.tool_id);
       if (!starts && known) {
         const ended = { ...known, state: event.state, result: event.result };
@@ -1580,7 +2001,7 @@ function applyMessageStreamEvent(event, options = {}) {
       } else if (starts && !known && (target.toolCalls?.length ?? 0) < MAX_TOOL_CALLS) {
         target.toolCalls = [...(target.toolCalls ?? []), { ...event }];
       }
-      renderTranscript();
+      renderToolCallUpdate(target);
       break;
     }
     case "message_complete": {
@@ -2282,10 +2703,16 @@ async function flushUnsent() {
   return !retryTimer;
 }
 
+function handlePageHide() {
+  cancelPendingDeltaRender();
+  saveUnsent();
+}
+
 async function closeWindow(discard = false) {
   const dialog = document.getElementById("close-dialog");
   if (closing || dialog.open) return;
   closing = true;
+  cancelPendingDeltaRender();
   try {
     if (!discard && !(await flushUnsent())) {
       dialog.showModal();
@@ -2293,11 +2720,11 @@ async function closeWindow(discard = false) {
       closing = false;
       return;
     }
-    window.removeEventListener("pagehide", saveUnsent);
+    window.removeEventListener("pagehide", handlePageHide);
     await invokeCommand("finish_close");
   } catch {
     closing = false;
-    window.addEventListener("pagehide", saveUnsent);
+    window.addEventListener("pagehide", handlePageHide);
     const banner = document.getElementById("runtime-banner");
     banner.textContent = "The window could not close. Try again.";
     banner.hidden = false;
@@ -2668,6 +3095,7 @@ async function deliverMessage(optimisticMsg, targetSessionId, typed = false) {
 async function handleCancelTurn() {
   const { activeSessionId: sessionId } = appState;
   if (!sessionId) return;
+  flushPendingDeltaRender();
   // The reply can end by itself just before it stops, and nothing may go after Stop.
   stopWaiting(sessionId);
   const sending = appState.sendingTo.get(sessionId);
@@ -3511,7 +3939,7 @@ function wireEvents() {
   }).observe(requests);
 
   document.addEventListener("keydown", handleGlobalKeydown);
-  window.addEventListener("pagehide", saveUnsent);
+  window.addEventListener("pagehide", handlePageHide);
   // Browsers differ on whether a click on something new still counts as part of a run.
   document.addEventListener("pointerdown", ({ timeStamp }) => {
     appState.pressHurried = timeStamp - appState.pressAt < PRESS_GAP;

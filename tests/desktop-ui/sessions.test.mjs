@@ -578,7 +578,8 @@ test("a redrawn list keeps the focus on the same chat, or moves it to the neares
   const [, old] = rows();
   old.click();
   await settle();
-  assert.equal(old.isConnected, false);
+  assert.equal(old.isConnected, true);
+  assert.equal(old.getAttribute("aria-current"), "true");
   assert.equal(focused(), "b");
   await finish();
   assert.equal(focused(), "b");
@@ -618,9 +619,9 @@ test("a redraw that changes nothing neither scrolls to the focused chat nor repe
   }).observe(get("sessions-search-status"), { childList: true });
   emit(stream, { kind: "message_complete", message_id: "m", content: "Done" });
   await settle();
-  assert.equal(old.isConnected, false);
+  assert.equal(old.isConnected, true);
   assert.equal(focused(), "a");
-  assert.ok(moves.length > 0 && moves.every((options) => options?.preventScroll));
+  assert.ok(moves.every((options) => options?.preventScroll));
   assert.equal(status(), "Showing 1 of 2 chats.");
   assert.equal(writes, 0);
 });

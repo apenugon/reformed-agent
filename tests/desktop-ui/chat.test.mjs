@@ -258,6 +258,7 @@ test("pieces without a start show, and so does a persistence warning on completi
   for (const content of ["first", "first second"]) {
     emit(stream, event("message_delta", { content, blocks: [] }));
   }
+  await settle();
   assert.equal(get("chat-transcript").querySelector(".role-assistant p").textContent, "first second");
   const blocks = [{ kind: "paragraph", children: [{ kind: "code", text: "safe" }] }];
   emit(stream, completed({ blocks, reply_saved: false }));

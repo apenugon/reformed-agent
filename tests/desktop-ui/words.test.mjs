@@ -55,6 +55,7 @@ test("each message names its writer, and its status only when there is one to te
   reply("message_complete", "stopped", { content: "Part", status: "interrupted" });
   reply("message_complete", "broken", { content: "Part", status: "failed", error: "No answer" });
   reply("message_delta", "running", { content: "The" });
+  await settle();
   assert.deepEqual(heads(), [
     "Assistant: Stopped", "Assistant: Failed", "Error", "Assistant: Replying",
   ]);

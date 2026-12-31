@@ -347,6 +347,7 @@ for (const failsFirst of [false, true]) {
     emit(stream, {
       kind: "message_delta", session_id: "made", message_id: "r", seq: null, content: "On it", blocks: [],
     });
+    await settle();
     const transcript = get("chat-transcript").textContent;
     assert.match(transcript, /first words.*On it/);
     assert.doesNotMatch(transcript, /May not have been sent/);
@@ -388,6 +389,7 @@ test("a first message whose chat reconnects before no answer still opens it", as
   emit(stream, {
     kind: "message_delta", session_id: "made", message_id: "r", seq: null, content: "On it", blocks: [],
   });
+  await settle();
   const transcript = get("chat-transcript").textContent;
   assert.match(transcript, /first words.*On it/);
   assert.doesNotMatch(transcript, /May not have been sent/);

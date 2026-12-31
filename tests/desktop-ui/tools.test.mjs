@@ -158,7 +158,8 @@ test("a piece of a reply changes only its own message, and a call only its own l
   const reply = transcript.lastElementChild;
   send(delta("two"));
   await settle();
-  assert.deepEqual(Array.from(touched), [reply]);
+  assert.ok(touched.size > 0);
+  assert.ok(Array.from(touched).every((el) => reply.contains(el)));
   touched.clear();
   send(finish("b"));
   await settle();
@@ -186,6 +187,7 @@ test("the transcript follows new text only from its end", async (t) => {
   layOut(transcript, 400, 1000);
   transcript.scrollTop = 576;
   send(delta("near the end"));
+  await settle();
   assert.equal(transcript.scrollTop, 1000);
   transcript.scrollTop = 575;
   send(delta("reading back"), start("a"), finish("a"));
@@ -213,9 +215,11 @@ test("only the person's own scrolling stops the transcript from following a repl
   layOut(transcript, 400, 1000);
   transcript.scrollTop = 600;
   send(delta("one"));
+  await settle();
   // A notice appears, so the messages get less room before the next piece.
   layOut(transcript, 340, 1000);
   send(delta("two"));
+  await settle();
   assert.equal(top, 660, "the next piece goes to the end");
   layOut(transcript, 300, 1000);
   resize(transcript);
@@ -225,6 +229,7 @@ test("only the person's own scrolling stops the transcript from following a repl
   layOut(transcript, 250, 1000);
   resize(transcript);
   send(delta("three"));
+  await settle();
   assert.equal(top, 500, "someone who scrolled up stays there");
   const show = (view) => document.querySelector(`.nav-btn[data-view="${view}"]`).click();
   show("gateway");
@@ -241,11 +246,13 @@ test("only the person's own scrolling stops the transcript from following a repl
   send(delta("four"), start("a"));
   layOut(transcript, 250, 1200);
   send(delta("five"));
+  await settle();
   assert.equal(top, 950, "someone back at the end follows again");
   // Opening the list of tool calls makes the messages longer.
   layOut(transcript, 250, 1500);
   transcript.querySelector(".tool-calls").dispatchEvent(new window.Event("toggle"));
   send(delta("six"));
+  await settle();
   assert.equal(top, 950, "someone who opened the list of tool calls can read it");
 });
 

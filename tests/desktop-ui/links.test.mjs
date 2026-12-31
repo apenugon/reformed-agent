@@ -221,12 +221,14 @@ test("a finished reply keeps its nodes, and lost focus moves to the page", async
   const [first] = links();
   choose(first);
   emit(stream, delta({ blocks: [{ kind: "paragraph", children: [link("https://example.com/2")] }] }));
+  await settle();
   assert.equal(links()[0], first);
   get("link-cancel-btn").click();
   assert.equal(document.activeElement, first);
 
   choose(links()[1]);
   emit(stream, delta({ content: "Changed", blocks: [{ kind: "paragraph", children: text("Changed") }] }));
+  await settle();
   assert.equal(transcript.textContent.includes("Changed"), true);
   get("link-cancel-btn").click();
   assert.equal(document.activeElement, get("main-content"));
