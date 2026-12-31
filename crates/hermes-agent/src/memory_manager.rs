@@ -724,3 +724,6 @@ mod security_tests;
 
 #[cfg(test)]
 mod message_sync_tests;
+
+#[cfg(test)]
+mod message_sync_e2e_tests;
