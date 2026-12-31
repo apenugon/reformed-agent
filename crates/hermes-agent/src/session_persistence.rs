@@ -114,6 +114,90 @@ pub fn persist_gateway_result<'a>(
     }
 }
 
+const MAX_WATERMARK_SESSIONS: usize = 64;
+
+type WatermarkUpdates = Vec<(String, Option<PrefixWatermark>)>;
+
+/// Cached active-prefix watermark for one session written through this handle.
+#[derive(Debug, Clone)]
+struct PrefixWatermark {
+    /// Per-message 128-bit fingerprints for all active rows in ascending `id` order.
+    fingerprints: Vec<[u64; 2]>,
+    /// Maximum active `messages.id` stored for this session (`0` when empty).
+    max_id: i64,
+    /// Monotonic usage counter for bounded LRU eviction.
+    last_used: u64,
+}
+
+/// Platform file identity used to detect out-of-band DB deletion or unlink+replace.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(not(unix))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity;
+
+fn current_file_identity(path: &Path) -> Option<FileIdentity> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(FileIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        Some(FileIdentity)
+    }
+}
+
+/// Pooled SQLite connection and validation metadata owned by one `SessionPersistence`.
+struct PooledDb {
+    conn: rusqlite::Connection,
+    file_id: Option<FileIdentity>,
+    /// `PRAGMA data_version` observed when schema, FTS triggers, and journal mode were verified.
+    schema_data_version: Option<i64>,
+    /// `PRAGMA data_version` observed when `watermarks` were last synchronized.
+    watermark_data_version: Option<i64>,
+    /// Whether `PRAGMA synchronous = NORMAL` was applied for a WAL-mode database.
+    wal_synchronous_normal: bool,
+    /// Per-session active-message prefix watermarks valid while `data_version` matches.
+    watermarks: HashMap<String, PrefixWatermark>,
+    watermark_clock: u64,
+}
+
+impl PooledDb {
+    fn record_watermark(&mut self, session_id: String, mut watermark: PrefixWatermark) {
+        self.watermark_clock = self.watermark_clock.wrapping_add(1);
+        watermark.last_used = self.watermark_clock;
+        if self.watermarks.len() >= MAX_WATERMARK_SESSIONS
+            && !self.watermarks.contains_key(&session_id)
+        {
+            if let Some(oldest_key) = self
+                .watermarks
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+            {
+                self.watermarks.remove(&oldest_key);
+            }
+        }
+        self.watermarks.insert(session_id, watermark);
+    }
+
+    fn clear_watermarks(&mut self) {
+        self.watermarks.clear();
+        self.watermark_data_version = None;
+    }
+}
+
 /// Manages session persistence to SQLite and markdown log files.
 pub struct SessionPersistence {
     /// Path to the SQLite database file.
@@ -122,6 +206,8 @@ pub struct SessionPersistence {
     sessions_dir: PathBuf,
     /// Directory for trajectory files.
     trajectories_dir: PathBuf,
+    /// Pooled SQLite connection released cleanly when this handle is dropped.
+    pool: Mutex<Option<PooledDb>>,
 }
 
 /// Result of one startup auto-maintenance pass.
@@ -653,7 +739,47 @@ impl SessionPersistence {
             db_path: home.join("sessions.db"),
             sessions_dir: home.join("sessions"),
             trajectories_dir: home.join("trajectories"),
+            pool: Mutex::new(None),
         }
+    }
+
+    fn lock_pool(&self) -> std::sync::MutexGuard<'_, Option<PooledDb>> {
+        match self.pool.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                *guard = None;
+                guard
+            }
+        }
+    }
+
+    fn evict_pooled_connection(&self) {
+        *self.lock_pool() = None;
+    }
+
+    fn data_version(conn: &rusqlite::Connection) -> rusqlite::Result<i64> {
+        conn.query_row("PRAGMA data_version", [], |row| row.get(0))
+    }
+
+    fn configure_wal_synchronous(conn: &rusqlite::Connection, journal_mode: &str) -> bool {
+        if journal_mode.eq_ignore_ascii_case("wal") {
+            let _ = conn.execute_batch("PRAGMA synchronous = NORMAL");
+            true
+        } else {
+            false
+        }
+    }
+
+    fn should_evict_result<T>(result: &Result<T, AgentError>) -> bool {
+        let Err(AgentError::Io(message)) = result else {
+            return false;
+        };
+        let lower = message.to_ascii_lowercase();
+        Self::is_malformed_db_error_message(&lower)
+            || lower.contains("not a database")
+            || lower.contains("disk i/o error")
+            || lower.contains("unable to open database")
     }
 
     /// Path to the SQLite session database.
@@ -895,6 +1021,8 @@ impl SessionPersistence {
     }
 
     pub fn repair_malformed_schema(&self, backup: bool) -> SchemaRepairReport {
+        // Release any pooled handle before backing up, rewriting, or vacuuming on disk.
+        self.evict_pooled_connection();
         let mut report = SchemaRepairReport {
             repaired: false,
             strategy: None,
@@ -939,16 +1067,15 @@ impl SessionPersistence {
 
     /// Number of queryable FTS indexes in the session database.
     pub fn fts_index_count(&self) -> Result<u32, AgentError> {
-        self.ensure_db()?;
-        let conn = Self::connect(&self.db_path)
-            .map_err(|e| AgentError::Io(format!("Failed to open sessions db: {e}")))?;
-        let mut count = 0u32;
-        for table in Self::FTS_TABLES {
-            if Self::named_fts_table_exists(&conn, table)? {
-                count += 1;
+        self.with_ensured_db(|pooled| {
+            let mut count = 0u32;
+            for table in Self::FTS_TABLES {
+                if Self::named_fts_table_exists(&pooled.conn, table)? {
+                    count += 1;
+                }
             }
-        }
-        Ok(count)
+            Ok(count)
+        })
     }
 
     /// Create using default home resolution:
@@ -958,36 +1085,195 @@ impl SessionPersistence {
         Self::new(crate::memory_plugins::default_hermes_home())
     }
 
-    pub fn ensure_db(&self) -> Result<(), AgentError> {
-        match self.ensure_db_inner() {
-            Ok(()) => Ok(()),
-            Err(err)
-                if Self::is_malformed_agent_error(&err)
-                    && Self::claim_schema_repair_attempt(&self.db_path) =>
-            {
-                tracing::error!(
-                    "sessions db schema is malformed ({}); attempting one automatic repair",
-                    err
-                );
-                let report = self.repair_malformed_schema(true);
-                if !report.repaired {
-                    return Err(AgentError::Io(format!(
-                        "sessions db malformed and repair failed: {}; backup: {}",
-                        report
-                            .error
-                            .as_deref()
-                            .unwrap_or("repair did not return a concrete error"),
-                        report
-                            .backup_path
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "not created".to_string())
-                    )));
-                }
-                self.ensure_db_inner()
-            }
-            Err(err) => Err(err),
+    fn repair_after_malformed(&self, err: AgentError) -> Result<(), AgentError> {
+        if !Self::is_malformed_agent_error(&err)
+            || !Self::claim_schema_repair_attempt(&self.db_path)
+        {
+            return Err(err);
         }
+        tracing::error!(
+            "sessions db schema is malformed ({}); attempting one automatic repair",
+            err
+        );
+        let report = self.repair_malformed_schema(true);
+        if !report.repaired {
+            return Err(AgentError::Io(format!(
+                "sessions db malformed and repair failed: {}; backup: {}",
+                report
+                    .error
+                    .as_deref()
+                    .unwrap_or("repair did not return a concrete error"),
+                report
+                    .backup_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "not created".to_string())
+            )));
+        }
+        Ok(())
+    }
+
+    fn is_pooled_schema_current(&self, guard: &Option<PooledDb>) -> bool {
+        let Some(pooled) = guard.as_ref() else {
+            return false;
+        };
+        let Some(verified_dv) = pooled.schema_data_version else {
+            return false;
+        };
+        let current_id = current_file_identity(&self.db_path);
+        if current_id.is_none() || pooled.file_id != current_id {
+            return false;
+        }
+        matches!(Self::data_version(&pooled.conn), Ok(dv) if dv == verified_dv)
+    }
+
+    fn open_and_init_pooled_db<'a>(
+        &self,
+        slot: &'a mut Option<PooledDb>,
+    ) -> Result<&'a mut PooledDb, AgentError> {
+        let parent = self.db_path.parent().expect("sessions db path has parent");
+        std::fs::create_dir_all(parent)
+            .map_err(|e| AgentError::Io(format!("Failed to create db directory: {e}")))?;
+
+        let _creating = (!self.db_path.try_exists()?)
+            .then(|| self.lock_snapshots(false))
+            .transpose()?;
+        let conn = Self::connect(&self.db_path)
+            .map_err(|e| AgentError::Io(format!("Failed to open sessions db: {e}")))?;
+
+        let journal_mode =
+            match conn.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0)) {
+                Ok(mode) => Some(mode),
+                Err(err) => {
+                    if Self::is_malformed_sqlite_error(&err) {
+                        return Err(AgentError::Io(format!(
+                            "sessions db schema malformed before initialization: {err}"
+                        )));
+                    }
+                    None
+                }
+            };
+
+        let fts_handled = if Self::base_schema_ready(&conn).map_err(Self::schema_io_err)? {
+            false
+        } else {
+            Self::init_schema_in_tx(&conn, &self.db_path)?
+        };
+        if !fts_handled {
+            Self::ensure_fts_schema(&conn, &self.db_path)?;
+        }
+
+        let wal_synchronous_normal = journal_mode
+            .as_deref()
+            .is_some_and(|mode| Self::configure_wal_synchronous(&conn, mode));
+        let dv = Self::data_version(&conn).ok();
+        let file_id = current_file_identity(&self.db_path);
+        Ok(slot.insert(PooledDb {
+            conn,
+            file_id,
+            schema_data_version: dv,
+            watermark_data_version: dv,
+            wal_synchronous_normal,
+            watermarks: HashMap::new(),
+            watermark_clock: 0,
+        }))
+    }
+
+    fn ensure_db_locked<'a>(
+        &self,
+        guard: &'a mut Option<PooledDb>,
+    ) -> Result<&'a mut PooledDb, AgentError> {
+        if !self.is_pooled_schema_current(guard) {
+            *guard = None;
+        }
+        match guard {
+            Some(pooled) => Ok(pooled),
+            slot => self.open_and_init_pooled_db(slot),
+        }
+    }
+
+    fn with_ensured_db_inner<T>(
+        &self,
+        allow_repair: bool,
+        op: impl FnOnce(&mut PooledDb) -> Result<T, AgentError>,
+    ) -> Result<T, AgentError> {
+        let mut guard = self.lock_pool();
+        let res = match self.ensure_db_locked(&mut guard) {
+            Ok(pooled) => op(pooled),
+            Err(err) if allow_repair => {
+                drop(guard);
+                self.repair_after_malformed(err)?;
+                guard = self.lock_pool();
+                let pooled = self.ensure_db_locked(&mut guard)?;
+                op(pooled)
+            }
+            Err(err) => return Err(err),
+        };
+        if Self::should_evict_result(&res) {
+            *guard = None;
+        }
+        res
+    }
+
+    fn with_ensured_db<T>(
+        &self,
+        op: impl FnOnce(&mut PooledDb) -> Result<T, AgentError>,
+    ) -> Result<T, AgentError> {
+        self.with_ensured_db_inner(true, op)
+    }
+
+    fn with_ensured_db_no_repair<T>(
+        &self,
+        op: impl FnOnce(&mut PooledDb) -> Result<T, AgentError>,
+    ) -> Result<T, AgentError> {
+        self.with_ensured_db_inner(false, op)
+    }
+
+    /// Reuse the pooled connection without creating tables or running migrations.
+    fn with_existing_conn<T>(
+        &self,
+        open_err_prefix: &str,
+        op: impl FnOnce(&rusqlite::Connection) -> Result<T, AgentError>,
+    ) -> Result<T, AgentError> {
+        let mut guard = self.lock_pool();
+        let current_id = current_file_identity(&self.db_path);
+        let reusable = guard
+            .as_ref()
+            .is_some_and(|pooled| current_id.is_some() && pooled.file_id == current_id);
+        if !reusable {
+            *guard = None;
+        }
+        if let Some(pooled) = guard.as_ref() {
+            let res = op(&pooled.conn);
+            if Self::should_evict_result(&res) {
+                *guard = None;
+            }
+            return res;
+        }
+        let conn = Self::connect(&self.db_path)
+            .map_err(|e| AgentError::Io(format!("{open_err_prefix}: {e}")))?;
+        let res = op(&conn);
+        if res.is_ok() {
+            let file_id = current_file_identity(&self.db_path);
+            let wal_synchronous_normal = conn
+                .query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
+                .ok()
+                .is_some_and(|mode| Self::configure_wal_synchronous(&conn, &mode));
+            *guard = Some(PooledDb {
+                conn,
+                file_id,
+                schema_data_version: None,
+                watermark_data_version: None,
+                wal_synchronous_normal,
+                watermarks: HashMap::new(),
+                watermark_clock: 0,
+            });
+        }
+        res
+    }
+
+    pub fn ensure_db(&self) -> Result<(), AgentError> {
+        self.with_ensured_db(|_| Ok(()))
     }
 
     const CORE_SCHEMA_SQL: &'static str = "CREATE TABLE IF NOT EXISTS sessions (
@@ -1045,6 +1331,24 @@ impl SessionPersistence {
         CREATE INDEX IF NOT EXISTS idx_request_usage_session
             ON request_usage(session_id, id);";
 
+    const SECONDARY_INDEXES_SQL: &'static str = "
+        CREATE INDEX IF NOT EXISTS idx_messages_session_active
+            ON messages(session_id, active, id);
+        CREATE INDEX IF NOT EXISTS idx_messages_session_active_role
+            ON messages(session_id, active, role, id);
+        CREATE INDEX IF NOT EXISTS idx_sessions_created_id
+            ON sessions(created_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS idx_sessions_parent
+            ON sessions(parent_session_id, id)
+            WHERE parent_session_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_sessions_updated
+            ON sessions(updated_at DESC, id, parent_session_id);
+        CREATE INDEX IF NOT EXISTS idx_sessions_interactive_updated
+            ON sessions(updated_at DESC)
+            WHERE platform IN ('cli', 'tui', 'desktop')
+              AND COALESCE(end_reason, '') <> 'compression';
+    ";
+
     fn schema_io_err(err: rusqlite::Error) -> AgentError {
         AgentError::Io(format!("Failed to initialize sessions db schema: {err}"))
     }
@@ -1065,11 +1369,20 @@ impl SessionPersistence {
         let objects: i64 = conn.query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE \
              (type = 'table' AND name IN ('sessions', 'messages', 'state_meta', 'request_usage')) \
-             OR (type = 'index' AND name IN ('idx_messages_session', 'idx_request_usage_session', 'idx_messages_session_active'))",
+             OR (type = 'index' AND name IN (
+                 'idx_messages_session',
+                 'idx_request_usage_session',
+                 'idx_messages_session_active',
+                 'idx_messages_session_active_role',
+                 'idx_sessions_created_id',
+                 'idx_sessions_parent',
+                 'idx_sessions_updated',
+                 'idx_sessions_interactive_updated'
+             ))",
             [],
             |row| row.get(0),
         )?;
-        if objects != 7 {
+        if objects != 12 {
             return Ok(false);
         }
         Ok(Self::has_columns(
@@ -1128,12 +1441,8 @@ impl SessionPersistence {
         ] {
             Self::ensure_numeric_column(&tx, table, column, def)?;
         }
-        tx.execute(
-            "CREATE INDEX IF NOT EXISTS idx_messages_session_active
-                ON messages(session_id, active, id)",
-            [],
-        )
-        .map_err(Self::schema_io_err)?;
+        tx.execute_batch(Self::SECONDARY_INDEXES_SQL)
+            .map_err(Self::schema_io_err)?;
         let has_messages: bool = tx
             .query_row("SELECT EXISTS(SELECT 1 FROM messages)", [], |row| {
                 row.get(0)
@@ -1150,49 +1459,18 @@ impl SessionPersistence {
         Ok(fts_handled)
     }
 
-    /// Ensure the SQLite database and tables exist.
-    fn ensure_db_inner(&self) -> Result<(), AgentError> {
-        let parent = self.db_path.parent().expect("sessions db path has parent");
-        std::fs::create_dir_all(parent)
-            .map_err(|e| AgentError::Io(format!("Failed to create db directory: {e}")))?;
-
-        let _creating = (!self.db_path.try_exists()?)
-            .then(|| self.lock_snapshots(false))
-            .transpose()?;
-        let conn = Self::connect(&self.db_path)
-            .map_err(|e| AgentError::Io(format!("Failed to open sessions db: {e}")))?;
-
-        if let Err(err) = conn.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0)) {
-            if Self::is_malformed_sqlite_error(&err) {
-                return Err(AgentError::Io(format!(
-                    "sessions db schema malformed before initialization: {err}"
-                )));
-            }
-        }
-
-        let fts_handled = if Self::base_schema_ready(&conn).map_err(Self::schema_io_err)? {
-            false
-        } else {
-            Self::init_schema_in_tx(&conn, &self.db_path)?
-        };
-        if !fts_handled {
-            Self::ensure_fts_schema(&conn, &self.db_path)?;
-        }
-
-        Ok(())
-    }
-
     /// Read this session's priced spend. Older sessions start at zero.
     pub fn session_spend_usd(&self, id: &str) -> Result<f64, AgentError> {
-        self.ensure_db_inner()?;
-        let conn = self.budget_connection()?;
-        let spent: f64 = conn
-            .query_row(
-                "SELECT COALESCE((SELECT spent_usd FROM sessions WHERE id = ?1), 0.0)",
-                [id],
-                |row| row.get(0),
-            )
-            .map_err(|e| AgentError::Io(format!("Failed to read session spend: {e}")))?;
+        let spent: f64 = self.with_ensured_db_no_repair(|pooled| {
+            pooled
+                .conn
+                .query_row(
+                    "SELECT COALESCE((SELECT spent_usd FROM sessions WHERE id = ?1), 0.0)",
+                    [id],
+                    |row| row.get(0),
+                )
+                .map_err(|e| AgentError::Io(format!("Failed to read session spend: {e}")))
+        })?;
         if !spent.is_finite() || spent < 0.0 {
             return Err(AgentError::Io("Invalid saved session spend".into()));
         }
@@ -1222,20 +1500,18 @@ impl SessionPersistence {
         Ok(BudgetLock(file))
     }
 
-    fn budget_connection(&self) -> Result<rusqlite::Connection, AgentError> {
-        Self::connect(&self.db_path)
-            .map_err(|e| AgentError::Io(format!("Failed to open session budget: {e}")))
-    }
-
     /// Record the outstanding request before dispatch. An interrupted request
     /// with unconfirmed spend must be reconciled before another one starts.
     pub(crate) fn begin_budget_request(&self, id: &str) -> Result<(), AgentError> {
         let now = hermes_core::time::now_rfc3339();
-        let changed = self.budget_connection()?.execute(
-            "INSERT INTO sessions (id, created_at, updated_at, budget_pending) VALUES (?1, ?2, ?2, 1)
-             ON CONFLICT(id) DO UPDATE SET budget_pending = 1 WHERE sessions.budget_pending = 0",
-            rusqlite::params![id, now],
-        ).map_err(|e| AgentError::Io(format!("Cannot reserve session budget: {e}")))?;
+        let changed = self.with_existing_conn("Failed to open session budget", |conn| {
+            conn.execute(
+                "INSERT INTO sessions (id, created_at, updated_at, budget_pending) VALUES (?1, ?2, ?2, 1)
+                 ON CONFLICT(id) DO UPDATE SET budget_pending = 1 WHERE sessions.budget_pending = 0",
+                rusqlite::params![id, now],
+            )
+            .map_err(|e| AgentError::Io(format!("Cannot reserve session budget: {e}")))
+        })?;
         if changed == 0 {
             return Err(AgentError::Io("Previous provider request has unconfirmed spend. Check the provider's usage and /reset to start a new budget.".into()));
         }
@@ -1248,14 +1524,14 @@ impl SessionPersistence {
                 "Invalid provider charge; session spend is unconfirmed".into(),
             ));
         }
-        let changed = self
-            .budget_connection()?
-            .execute(
+        let changed = self.with_existing_conn("Failed to open session budget", |conn| {
+            conn.execute(
                 "UPDATE sessions SET spent_usd = spent_usd + ?2, budget_pending = 0
-             WHERE id = ?1 AND budget_pending = 1",
+                 WHERE id = ?1 AND budget_pending = 1",
                 rusqlite::params![id, usd],
             )
-            .map_err(|e| AgentError::Io(format!("Failed to record session spend: {e}")))?;
+            .map_err(|e| AgentError::Io(format!("Failed to record session spend: {e}")))
+        })?;
         if changed != 1 {
             return Err(AgentError::Io("Missing pending session charge".into()));
         }
@@ -1272,43 +1548,46 @@ impl SessionPersistence {
         {
             return Ok(());
         }
-        self.ensure_db_inner()?;
-        self.budget_connection()?
-            .execute(
-                "UPDATE sessions SET spent_usd = 0, budget_pending = 0 WHERE id = ?1",
-                [id],
-            )
-            .map_err(|e| AgentError::Io(format!("Failed to reset session spend: {e}")))?;
-        Ok(())
+        self.with_ensured_db_no_repair(|pooled| {
+            pooled
+                .conn
+                .execute(
+                    "UPDATE sessions SET spent_usd = 0, budget_pending = 0 WHERE id = ?1",
+                    [id],
+                )
+                .map_err(|e| AgentError::Io(format!("Failed to reset session spend: {e}")))?;
+            Ok(())
+        })
     }
 
     /// Read a metadata key from `state_meta`.
     pub fn get_meta(&self, key: &str) -> Result<Option<String>, AgentError> {
-        self.ensure_db()?;
-        let conn = Self::connect(&self.db_path)
-            .map_err(|e| AgentError::Io(format!("Failed to open sessions db: {e}")))?;
-        let mut stmt = conn
-            .prepare("SELECT value FROM state_meta WHERE key = ?1")
-            .map_err(|e| AgentError::Io(format!("Failed to prepare meta query: {e}")))?;
-        match stmt.query_row(rusqlite::params![key], |row| row.get::<_, String>(0)) {
-            Ok(v) => Ok(Some(v)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(AgentError::Io(format!("Failed to read state_meta: {e}"))),
-        }
+        self.with_ensured_db(|pooled| {
+            let mut stmt = pooled
+                .conn
+                .prepare("SELECT value FROM state_meta WHERE key = ?1")
+                .map_err(|e| AgentError::Io(format!("Failed to prepare meta query: {e}")))?;
+            match stmt.query_row(rusqlite::params![key], |row| row.get::<_, String>(0)) {
+                Ok(v) => Ok(Some(v)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(AgentError::Io(format!("Failed to read state_meta: {e}"))),
+            }
+        })
     }
 
     /// Upsert a metadata key in `state_meta`.
     pub fn set_meta(&self, key: &str, value: &str) -> Result<(), AgentError> {
-        self.ensure_db()?;
-        let conn = Self::connect(&self.db_path)
-            .map_err(|e| AgentError::Io(format!("Failed to open sessions db: {e}")))?;
-        conn.execute(
-            "INSERT INTO state_meta (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            rusqlite::params![key, value],
-        )
-        .map_err(|e| AgentError::Io(format!("Failed to upsert state_meta: {e}")))?;
-        Ok(())
+        self.with_ensured_db(|pooled| {
+            pooled
+                .conn
+                .execute(
+                    "INSERT INTO state_meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    rusqlite::params![key, value],
+                )
+                .map_err(|e| AgentError::Io(format!("Failed to upsert state_meta: {e}")))?;
+            Ok(())
+        })
     }
 
     /// Merge fragmented FTS5 b-tree segments in `sessions.db`.
@@ -1318,18 +1597,15 @@ impl SessionPersistence {
     /// segments into a smaller/faster representation. Optional or unavailable
     /// FTS indexes are skipped.
     pub fn optimize_fts(&self) -> Result<u32, AgentError> {
-        self.ensure_db()?;
-        let conn = Self::connect(&self.db_path)
-            .map_err(|e| AgentError::Io(format!("Failed to open sessions db: {e}")))?;
-        Self::optimize_fts_on_conn(&conn)
+        self.with_ensured_db(|pooled| Self::optimize_fts_on_conn(&pooled.conn))
     }
 
     /// Reclaim free pages in `sessions.db` after large prune operations.
     pub fn vacuum(&self) -> Result<(), AgentError> {
-        self.ensure_db()?;
-        let conn = Self::connect(&self.db_path)
-            .map_err(|e| AgentError::Io(format!("Failed to open sessions db: {e}")))?;
-        Self::vacuum_on_conn_with_fts_opt(&conn, Self::optimize_fts_on_conn)
+        self.with_ensured_db(|pooled| {
+            pooled.clear_watermarks();
+            Self::vacuum_on_conn_with_fts_opt(&pooled.conn, Self::optimize_fts_on_conn)
+        })
     }
 
     fn vacuum_on_conn_with_fts_opt(
@@ -1351,10 +1627,7 @@ impl SessionPersistence {
     /// shutdown hooks. Databases not currently in WAL mode accept this pragma
     /// and return a no-op result.
     pub fn truncate_wal_checkpoint(&self) -> Result<(), AgentError> {
-        self.ensure_db()?;
-        let conn = Self::connect(&self.db_path)
-            .map_err(|e| AgentError::Io(format!("Failed to open sessions db: {e}")))?;
-        Self::truncate_wal_on(&conn)
+        self.with_ensured_db(|pooled| Self::truncate_wal_on(&pooled.conn))
     }
 
     fn truncate_wal_on(conn: &rusqlite::Connection) -> Result<(), AgentError> {
@@ -1395,7 +1668,7 @@ impl SessionPersistence {
         batch_size: usize,
         mut before_batch: impl FnMut(usize, &rusqlite::Connection),
     ) -> Result<u64, AgentError> {
-        self.ensure_db()?;
+        let wal_normal = self.with_ensured_db(|pooled| Ok(pooled.wal_synchronous_normal))?;
         // No session predates the earliest instant, so a longer window stops
         // there instead of overflowing.
         let cutoff = hermes_core::time::rfc3339(
@@ -1405,6 +1678,9 @@ impl SessionPersistence {
         );
         let mut conn = Self::connect(&self.db_path)
             .map_err(|e| AgentError::Io(format!("Failed to open sessions db: {e}")))?;
+        if wal_normal {
+            let _ = conn.execute_batch("PRAGMA synchronous = NORMAL");
+        }
 
         let mut session_ids: Vec<String> = Vec::new();
         {
@@ -1441,6 +1717,13 @@ impl SessionPersistence {
                 Ok::<_, rusqlite::Error>(())
             })
         });
+        if !deleted.is_empty() {
+            if let Some(pooled) = self.lock_pool().as_mut() {
+                for sid in &deleted {
+                    pooled.watermarks.remove(sid);
+                }
+            }
+        }
         // Committed batches stay deleted whatever happened later, so their caches go too.
         let home = self.sessions_dir.parent().expect("sessions dir has parent");
         let archives = home.join(crate::context::tool_result_prune::PRUNED_SUBDIR);
@@ -1476,7 +1759,7 @@ impl SessionPersistence {
         // Only compression edges join a lineage; branches and subagents prune on their own.
         let edges =
             "SELECT c.id, p.id FROM sessions c JOIN sessions p ON p.id = c.parent_session_id
-             WHERE p.end_reason = 'compression'";
+             WHERE c.parent_session_id IS NOT NULL AND p.end_reason = 'compression'";
         let mut stmt = conn.prepare(edges)?;
         let parents = stmt
             .query_map([], |row| {
@@ -1561,18 +1844,14 @@ impl SessionPersistence {
         if !self.db_path.exists() {
             return Ok(false);
         }
-        self.ensure_db()?;
         let failed = |e: rusqlite::Error| AgentError::Io(format!("Failed to look up session: {e}"));
-        let conn = Self::connect(&self.db_path).map_err(failed)?;
-        Self::holds_session(&conn, session_id).map_err(failed)
+        self.with_ensured_db(|pooled| Self::holds_session(&pooled.conn, session_id).map_err(failed))
     }
 
     fn holds_session(conn: &rusqlite::Connection, session_id: &str) -> rusqlite::Result<bool> {
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
-            [session_id],
-            |row| row.get(0),
-        )
+        let mut stmt =
+            conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)")?;
+        stmt.query_row([session_id], |row| row.get(0))
     }
 
     /// `session_id`, then the rows compaction stored its earlier transcripts in, newest first.
@@ -1622,36 +1901,38 @@ impl SessionPersistence {
         }
         let mut deleted = false;
         if self.db_path.exists() {
-            self.ensure_db()?;
-            let conn = Self::connect(&self.db_path)
-                .map_err(|e| AgentError::Io(format!("Failed to open sessions db: {e}")))?;
-            let tx = conn
-                .unchecked_transaction()
-                .map_err(|e| AgentError::Io(format!("Failed to open delete transaction: {e}")))?;
-            deleted = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
-                    rusqlite::params![session_id],
-                    |row| row.get(0),
-                )
-                .map_err(|e| AgentError::Io(format!("Failed to look up session: {e}")))?;
-            // As upstream, a session the store does not hold changes nothing there.
-            if deleted {
-                let failed = |e: rusqlite::Error| {
-                    AgentError::Io(format!("Failed to delete session data: {e}"))
-                };
-                for id in Self::with_compacted_transcripts(&tx, session_id).map_err(failed)? {
-                    for sql in [
-                        "UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?1",
-                        "DELETE FROM messages WHERE session_id = ?1",
-                        "DELETE FROM sessions WHERE id = ?1",
-                    ] {
-                        tx.execute(sql, [&id]).map_err(failed)?;
+            deleted = self.with_ensured_db(|pooled| {
+                let tx = pooled.conn.transaction().map_err(|e| {
+                    AgentError::Io(format!("Failed to open delete transaction: {e}"))
+                })?;
+                let found: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+                        rusqlite::params![session_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| AgentError::Io(format!("Failed to look up session: {e}")))?;
+                // As upstream, a session the store does not hold changes nothing there.
+                if found {
+                    let failed = |e: rusqlite::Error| {
+                        AgentError::Io(format!("Failed to delete session data: {e}"))
+                    };
+                    for id in Self::with_compacted_transcripts(&tx, session_id).map_err(failed)? {
+                        for sql in [
+                            "UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?1",
+                            "DELETE FROM messages WHERE session_id = ?1",
+                            "DELETE FROM sessions WHERE id = ?1",
+                        ] {
+                            tx.execute(sql, [&id]).map_err(failed)?;
+                        }
                     }
+                    tx.commit().map_err(|e| {
+                        AgentError::Io(format!("Failed to commit session delete: {e}"))
+                    })?;
+                    pooled.clear_watermarks();
                 }
-                tx.commit()
-                    .map_err(|e| AgentError::Io(format!("Failed to commit session delete: {e}")))?;
-            }
+                Ok(found)
+            })?;
         }
         crate::context::cache_keep_alive::forget(session_id);
         if let Some(home) = self.sessions_dir.parent() {
@@ -1691,27 +1972,32 @@ impl SessionPersistence {
         if session_id.is_empty() || !self.db_path.exists() {
             return Ok(false);
         }
-        self.ensure_db()?;
-        let conn = Self::connect(&self.db_path)
-            .map_err(|e| AgentError::Io(format!("Failed to open sessions db: {e}")))?;
-
-        let deleted = conn
-            .execute(
-                "DELETE FROM sessions
-                 WHERE id = ?1
-                   AND NULLIF(TRIM(title), '') IS NULL
-                   AND NOT EXISTS (
-                       SELECT 1 FROM messages
-                       WHERE messages.session_id = sessions.id
-                   )
-                   AND NOT EXISTS (
-                       SELECT 1 FROM sessions child
-                       WHERE child.parent_session_id = sessions.id
-                   )",
-                rusqlite::params![session_id],
-            )
-            .map_err(|e| AgentError::Io(format!("Failed to delete empty session row: {e}")))?
-            > 0;
+        let deleted = self.with_ensured_db(|pooled| {
+            let mut stmt = pooled
+                .conn
+                .prepare_cached(
+                    "DELETE FROM sessions
+                     WHERE id = ?1
+                       AND NULLIF(TRIM(title), '') IS NULL
+                       AND NOT EXISTS (
+                           SELECT 1 FROM messages
+                           WHERE messages.session_id = sessions.id
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM sessions child
+                           WHERE child.parent_session_id = sessions.id
+                       )",
+                )
+                .map_err(|e| AgentError::Io(format!("Failed to delete empty session row: {e}")))?;
+            let removed = stmt
+                .execute(rusqlite::params![session_id])
+                .map_err(|e| AgentError::Io(format!("Failed to delete empty session row: {e}")))?
+                > 0;
+            if removed {
+                pooled.watermarks.remove(session_id);
+            }
+            Ok(removed)
+        })?;
 
         if deleted {
             self.remove_empty_session_files(session_id)?;
@@ -1830,6 +2116,10 @@ mod fts_open_tests;
 #[cfg(test)]
 #[path = "session_persistence/incremental_flush_tests.rs"]
 mod incremental_flush_tests;
+
+#[cfg(test)]
+#[path = "session_persistence/perf_tests.rs"]
+mod perf_tests;
 
 #[cfg(test)]
 mod tests;
