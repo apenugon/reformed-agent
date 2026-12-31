@@ -502,6 +502,36 @@ impl<'de> serde::Deserialize<'de> for StrMetric {
     }
 }
 
+#[inline]
+fn validate_image_meta_map<'de, A: de::MapAccess<'de>>(
+    mut map: A,
+    key_bit: impl Fn(&str) -> Option<u8>,
+) -> Result<(), A::Error> {
+    let mut seen = 0u8;
+    while let Some(key) = map.next_key::<&str>()? {
+        let Some(bit) = key_bit(key) else {
+            return Err(de::Error::custom("fallback"));
+        };
+        if seen & bit != 0 {
+            return Err(de::Error::custom("fallback"));
+        }
+        seen |= bit;
+        let metric: StrMetric = map.next_value()?;
+        let valid = if bit == 1 {
+            metric.non_blank
+        } else {
+            metric.len <= MAX_IMAGE_META_LEN
+        };
+        if !valid {
+            return Err(de::Error::custom("fallback"));
+        }
+    }
+    if seen & 1 == 0 {
+        return Err(de::Error::custom("fallback"));
+    }
+    Ok(())
+}
+
 struct ValidImageUrl;
 struct ValidImageUrlVisitor;
 
@@ -519,31 +549,12 @@ impl<'de> de::Visitor<'de> for ValidImageUrlVisitor {
         Ok(ValidImageUrl)
     }
 
-    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut seen = 0u8;
-        while let Some(key) = map.next_key::<&str>()? {
-            let bit = match key {
-                "url" => 1u8,
-                "detail" => 2u8,
-                _ => return Err(de::Error::custom("fallback")),
-            };
-            if seen & bit != 0 {
-                return Err(de::Error::custom("fallback"));
-            }
-            seen |= bit;
-            let metric: StrMetric = map.next_value()?;
-            let valid = if bit == 1 {
-                metric.non_blank
-            } else {
-                metric.len <= MAX_IMAGE_META_LEN
-            };
-            if !valid {
-                return Err(de::Error::custom("fallback"));
-            }
-        }
-        if seen & 1 == 0 {
-            return Err(de::Error::custom("fallback"));
-        }
+    fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        validate_image_meta_map(map, |key| match key {
+            "url" => Some(1),
+            "detail" => Some(2),
+            _ => None,
+        })?;
         Ok(ValidImageUrl)
     }
 }
@@ -564,33 +575,14 @@ impl<'de> de::Visitor<'de> for ValidRawSourceVisitor {
         f.write_str("an image source object")
     }
 
-    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut seen = 0u8;
-        while let Some(key) = map.next_key::<&str>()? {
-            let bit = match key {
-                "data" => 1u8,
-                "type" => 2u8,
-                "media_type" => 4u8,
-                "mime_type" => 8u8,
-                _ => return Err(de::Error::custom("fallback")),
-            };
-            if seen & bit != 0 {
-                return Err(de::Error::custom("fallback"));
-            }
-            seen |= bit;
-            let metric: StrMetric = map.next_value()?;
-            let valid = if bit == 1 {
-                metric.non_blank
-            } else {
-                metric.len <= MAX_IMAGE_META_LEN
-            };
-            if !valid {
-                return Err(de::Error::custom("fallback"));
-            }
-        }
-        if seen & 1 == 0 {
-            return Err(de::Error::custom("fallback"));
-        }
+    fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        validate_image_meta_map(map, |key| match key {
+            "data" => Some(1),
+            "type" => Some(2),
+            "media_type" => Some(4),
+            "mime_type" => Some(8),
+            _ => None,
+        })?;
         Ok(ValidRawSource)
     }
 }

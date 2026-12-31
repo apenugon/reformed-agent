@@ -1614,11 +1614,12 @@ mod tests {
         ));
         cm.add_message(Message::tool_result("call_90", "Y".repeat(9_000)));
         cm.add_message(Message::tool_result("call_91", "Z".repeat(9_000)));
-        for i in 0..tool_result_prune::PROTECT_LAST_N - 1 {
+        for i in 0..tool_result_prune::PROTECT_LAST_N - 2 {
             cm.add_message(Message::assistant(format!("pad {i}")));
         }
-        // `history[len - PROTECT_LAST_N]` is `call_91` (MessageRole::Tool), so end backs up past
-        // both tool results leaving zero prunable candidates.
+        cm.add_message(Message::user("pad boundary"));
+        // `turn_start` is at the trailing user message, so `end` lands on `call_91`
+        // (`MessageRole::Tool`) and backs up past both tool results, leaving zero candidates.
         assert_eq!(
             cm.prune_tool_results("s-boundary", 0),
             tool_result_prune::PruneOutcome::default()
