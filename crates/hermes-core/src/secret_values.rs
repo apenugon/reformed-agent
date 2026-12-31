@@ -394,6 +394,7 @@ fn register_json_values(prefix: &str, value: &Value, credential_file: bool) {
 }
 
 #[cfg(windows)]
+#[deny(unsafe_op_in_unsafe_fn)]
 mod win_env {
     #[link(name = "kernel32")]
     extern "system" {
@@ -401,50 +402,75 @@ mod win_env {
         fn FreeEnvironmentStringsW(block: *mut u16) -> i32;
     }
 
+    /// Upper bound on UTF-16 code units scanned in a process environment block
+    /// (4 MiB, 64x Windows' 32,767-char `CreateProcess` block limit and far
+    /// below `isize::MAX / size_of::<u16>()`). If exceeded without a double-NUL
+    /// terminator, callers fall back safely to `std::env::vars_os()`.
+    pub(super) const MAX_ENV_BLOCK_UNITS: usize = 2 * 1024 * 1024;
+
     /// Owned view over a Windows UTF-16 environment block.
     pub(super) struct EnvBlock {
         ptr: *mut u16,
-        len: usize,
+        len: Option<usize>,
         owned: bool,
     }
 
     impl EnvBlock {
         pub(super) fn read() -> Self {
             // SAFETY: `GetEnvironmentStringsW` takes no arguments and returns either null
-            // or a caller-owned double-NUL-terminated UTF-16 block freed via
+            // or a caller-owned double-NUL-terminated UTF-16 snapshot block freed via
             // `FreeEnvironmentStringsW` in `Drop`.
             // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-            unsafe {
-                let ptr = GetEnvironmentStringsW();
-                Self::from_raw(ptr, true)
-            }
+            let ptr = unsafe { GetEnvironmentStringsW() };
+            // SAFETY: `ptr` came directly from `GetEnvironmentStringsW` and is owned by `Self`.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            unsafe { Self::from_raw_bounded(ptr, true, MAX_ENV_BLOCK_UNITS) }
         }
 
-        /// Wraps a raw Windows environment block pointer.
+        /// Wraps a raw Windows environment block pointer with an explicit scan bound.
         ///
         /// # Safety
-        /// `ptr` must be null or point to a readable double-NUL-terminated UTF-16
-        /// block valid for the lifetime of this guard. When `owned` is true and
-        /// `ptr` is non-null, `ptr` must have been returned by `GetEnvironmentStringsW`.
+        /// `ptr` must be null or point to a readable UTF-16 allocation valid for
+        /// at least `max_units` code units (or up to its terminating double-NUL
+        /// within `max_units`) for the lifetime of this guard. When `owned` is true
+        /// and `ptr` is non-null, `ptr` must have been returned by
+        /// `GetEnvironmentStringsW`.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        pub(super) unsafe fn from_raw(ptr: *mut u16, owned: bool) -> Self {
-            let len = if ptr.is_null() {
-                0
-            } else {
-                measure_block_len(ptr)
+        pub(super) unsafe fn from_raw_bounded(
+            ptr: *mut u16,
+            owned: bool,
+            max_units: usize,
+        ) -> Self {
+            // Establish RAII ownership before scanning so `FreeEnvironmentStringsW`
+            // runs even if measurement were ever interrupted.
+            let mut block = Self {
+                ptr,
+                len: None,
+                owned,
             };
-            Self { ptr, len, owned }
+            if ptr.is_null() || !ptr.is_aligned() {
+                return block;
+            }
+            // SAFETY: `ptr` is non-null, aligned for `u16`, and readable within `max_units`
+            // up to its terminating empty entry per caller contract.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            block.len = unsafe { measure_block_len_bounded(ptr, max_units) };
+            block
         }
 
-        pub(super) fn as_slice(&self) -> &[u16] {
-            if self.len == 0 {
-                &[]
-            } else {
-                // SAFETY: `self.ptr` is non-null and readable for `self.len` UTF-16
-                // code units until `Drop` frees it via `FreeEnvironmentStringsW`.
-                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-                unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        /// Returns the validated UTF-16 environment block slice, or `None` if the
+        /// block pointer was null/misaligned or lacked a double-NUL terminator
+        /// within the safety bound (signalling safe `std::env::vars_os()` fallback).
+        pub(super) fn as_slice(&self) -> Option<&[u16]> {
+            let len = self.len?;
+            if len == 0 {
+                return Some(&[]);
             }
+            // SAFETY: `self.ptr` was verified non-null and aligned in `from_raw_bounded`,
+            // `len <= MAX_ENV_BLOCK_UNITS <= isize::MAX / size_of::<u16>()`, and all
+            // `len` code units remain readable until `Drop` frees the block.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            Some(unsafe { std::slice::from_raw_parts(self.ptr, len) })
         }
     }
 
@@ -459,24 +485,33 @@ mod win_env {
     }
 
     /// Measures the code-unit length up to the empty entry terminating a Windows
-    /// environment block.
+    /// environment block, returning `None` if `max_units` is reached first.
     ///
     /// # Safety
-    /// `ptr` must be non-null and point to a readable UTF-16 sequence ending with
-    /// an empty NUL-terminated entry (`[0]` when empty, or `[..., 0, 0]`).
+    /// `ptr` must be non-null, aligned for `u16`, and readable for up to
+    /// `max_units` code units (or up to the terminating empty entry, whichever
+    /// comes first).
     // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    unsafe fn measure_block_len(ptr: *const u16) -> usize {
+    unsafe fn measure_block_len_bounded(ptr: *const u16, max_units: usize) -> Option<usize> {
         let mut i = 0usize;
-        loop {
-            if *ptr.add(i) == 0 {
-                return i;
+        while i < max_units {
+            // SAFETY: `i < max_units` and caller guarantees readability up to terminator/`max_units`.
+            // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+            if unsafe { *ptr.add(i) } == 0 {
+                return Some(i);
             }
             i += 1;
-            while *ptr.add(i) != 0 {
+            while i < max_units {
+                // SAFETY: `i < max_units` and within the current NUL-terminated entry.
+                // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
+                let unit = unsafe { *ptr.add(i) };
                 i += 1;
+                if unit == 0 {
+                    break;
+                }
             }
-            i += 1;
         }
+        None
     }
 }
 
@@ -504,7 +539,6 @@ fn parse_utf16_env_block(block: &[u16]) -> Vec<(String, String)> {
     env_secrets
 }
 
-#[cfg(not(windows))]
 fn collect_env_secrets() -> Vec<(String, String)> {
     let mut env_secrets = Vec::new();
     for (name, value) in std::env::vars_os() {
@@ -739,11 +773,11 @@ fn store_compiled_cache(
 fn compiled_secrets() -> Arc<CompiledSecrets> {
     let reg_ver = REGISTERED_VERSION.load(Ordering::Acquire);
     let block = win_env::EnvBlock::read();
-    {
+    if let Some(slice) = block.as_slice() {
         let cache = CACHE.read_or_recover();
         if cache.initialized
             && cache.registered_version == reg_ver
-            && cache.raw_env.as_slice() == block.as_slice()
+            && cache.raw_env.as_slice() == slice
         {
             return Arc::clone(&cache.compiled);
         }
@@ -756,10 +790,18 @@ fn compiled_secrets() -> Arc<CompiledSecrets> {
 fn refresh_cache_windows() -> Arc<CompiledSecrets> {
     let mut cache = CACHE.write_or_recover();
     let block = win_env::EnvBlock::read();
-    let env_secrets = parse_utf16_env_block(block.as_slice());
+    let env_secrets = match block.as_slice() {
+        Some(slice) => {
+            cache.raw_env.clear();
+            cache.raw_env.extend_from_slice(slice);
+            parse_utf16_env_block(slice)
+        }
+        None => {
+            cache.raw_env.clear();
+            collect_env_secrets()
+        }
+    };
     let registered = REGISTERED.read_or_recover();
-    cache.raw_env.clear();
-    cache.raw_env.extend_from_slice(block.as_slice());
     if cache.initialized
         && cache.registered_version == registered.version
         && cache.env_secrets == env_secrets

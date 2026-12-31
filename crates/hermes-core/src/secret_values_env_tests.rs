@@ -185,18 +185,39 @@ fn parse_utf16_env_block_handles_secrets_drive_vars_malformed_and_surrogates() {
 
 #[cfg(windows)]
 #[test]
-fn win_env_block_handles_null_empty_and_live_environment() {
+fn win_env_block_handles_null_misaligned_empty_unterminated_and_live_environment() {
     // SAFETY: null pointer is explicitly handled without dereferencing or freeing.
-    let null_block = unsafe { win_env::EnvBlock::from_raw(std::ptr::null_mut(), true) };
-    assert!(null_block.as_slice().is_empty());
+    let null_block = unsafe {
+        win_env::EnvBlock::from_raw_bounded(
+            std::ptr::null_mut(),
+            true,
+            win_env::MAX_ENV_BLOCK_UNITS,
+        )
+    };
+    assert!(null_block.as_slice().is_none());
+
+    let misaligned_ptr = std::ptr::without_provenance_mut::<u16>(1);
+    // SAFETY: misaligned pointer is rejected before any dereference and `owned` is false.
+    let misaligned_block =
+        unsafe { win_env::EnvBlock::from_raw_bounded(misaligned_ptr, false, 16) };
+    assert!(misaligned_block.as_slice().is_none());
 
     let mut empty = [0u16, 0u16];
     // SAFETY: `empty` is a valid double-NUL-terminated stack slice and `owned` is false.
-    let empty_block = unsafe { win_env::EnvBlock::from_raw(empty.as_mut_ptr(), false) };
-    assert!(empty_block.as_slice().is_empty());
+    let empty_block = unsafe { win_env::EnvBlock::from_raw_bounded(empty.as_mut_ptr(), false, 2) };
+    assert_eq!(empty_block.as_slice(), Some(&[][..]));
+
+    // A block lacking a terminating double-NUL within the bound must return None (safe fallback).
+    let mut unterminated = [u16::from(b'A'), u16::from(b'='), u16::from(b'1'), 0u16];
+    // SAFETY: `unterminated` is valid and readable for 4 code units and `owned` is false.
+    let capped = unsafe {
+        win_env::EnvBlock::from_raw_bounded(unterminated.as_mut_ptr(), false, unterminated.len())
+    };
+    assert!(capped.as_slice().is_none());
 
     let live = win_env::EnvBlock::read();
-    assert!(!live.as_slice().is_empty());
+    assert!(live.as_slice().is_some_and(|s| !s.is_empty()));
+    assert!(!collect_env_secrets().is_empty() || std::env::vars_os().count() > 0);
 }
 
 #[test]
