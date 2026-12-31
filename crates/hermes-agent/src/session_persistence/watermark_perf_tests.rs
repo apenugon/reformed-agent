@@ -203,17 +203,11 @@ fn cross_process_external_writer_invalidates_watermark_without_data_loss_or_dupl
         .unwrap();
     assert_eq!(writer_a.load_session("shared").unwrap(), history);
 
-    // Case 3: Direct stale watermark with matching fingerprints but wrong DB count/max_id
+    // Case 3: Direct stale watermark with matching prefix but wrong DB count/max_id
     // exercises the in-transaction `(COUNT(*), MAX(id))` defense-in-depth fallback.
     let conn = Connection::open(writer_a.db_path()).unwrap();
-    let stale_wm = PrefixWatermark {
-        fingerprints: history[..2]
-            .iter()
-            .map(SessionPersistence::message_fingerprint)
-            .collect(),
-        max_id: 999_999,
-        last_used: 0,
-    };
+    let stale_wm = PrefixWatermark::from_messages(&history[..2], 999_999, MAX_WATERMARK_BYTES)
+        .expect("small prefix fits budget");
     let refreshed = SessionPersistence::flush_messages_to_session_db_cached(
         &conn,
         "shared",
@@ -221,7 +215,10 @@ fn cross_process_external_writer_invalidates_watermark_without_data_loss_or_dupl
         Some(&stale_wm),
     )
     .unwrap();
-    assert_eq!(refreshed.fingerprints.len(), history.len());
+    match refreshed {
+        WatermarkUpdate::Replace(Some(wm)) => assert_eq!(wm.messages.len(), history.len()),
+        other => panic!("expected Replace watermark fallback, got {other:?}"),
+    }
     assert_eq!(writer_a.load_session("shared").unwrap(), history);
 }
 
@@ -338,4 +335,30 @@ fn lifecycle_mutations_invalidate_cached_watermarks_cleanly() {
         })
         .unwrap();
     assert_eq!(store.load_session("imp-1").unwrap().len(), 1);
+}
+
+#[test]
+fn exact_prefix_watermark_detects_field_changes_and_enforces_byte_budget() {
+    let base = rich_message_with_all_json_variants();
+    let cached = PersistedMessage::from_message(&base);
+    assert!(cached.matches(&base));
+
+    let mut left = Message::user("ab");
+    left.name = Some("c".into());
+    let mut right = Message::user("a");
+    right.name = Some("bc".into());
+    assert!(!PersistedMessage::from_message(&left).matches(&right));
+
+    let mut diff_role = base.clone();
+    diff_role.role = MessageRole::User;
+    let mut diff_reasoning = base.clone();
+    diff_reasoning.reasoning_content = Some("changed".into());
+    let mut diff_extra = base.clone();
+    diff_extra.tool_calls.as_mut().unwrap()[0].extra_content = Some(json!({"int_num": 43}));
+    for variant in [diff_role, diff_reasoning, diff_extra] {
+        assert!(!cached.matches(&variant));
+    }
+
+    // Budget cap refuses to retain oversized transcripts without failing persistence.
+    assert!(PrefixWatermark::from_messages(&[base], 1, 16).is_none());
 }

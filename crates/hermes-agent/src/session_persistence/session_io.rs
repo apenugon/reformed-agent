@@ -1,127 +1,6 @@
 // SPDX-License-Identifier: MIT
 // See LICENSE and NOTICE for copyright notices and Reformed Agent attribution.
 
-struct MessageHasher {
-    h1: u64,
-    h2: u64,
-}
-
-impl MessageHasher {
-    const K1: u64 = 0x9E37_79B9_7F4A_7C15;
-    const K2: u64 = 0xBF58_476D_1CE4_E5B9;
-    const K3: u64 = 0x94D0_49BB_1331_11EB;
-
-    fn new() -> Self {
-        Self {
-            h1: 0x243F_6A88_85A3_08D3,
-            h2: 0x1319_8A2E_0370_7344,
-        }
-    }
-
-    #[inline]
-    fn mix_u64(&mut self, value: u64) {
-        self.h1 = (self.h1 ^ value).wrapping_mul(Self::K1).rotate_left(27);
-        self.h2 = (self.h2 ^ value.wrapping_mul(Self::K2))
-            .wrapping_mul(Self::K3)
-            .rotate_left(31);
-    }
-
-    fn write_bytes(&mut self, bytes: &[u8]) {
-        self.mix_u64(bytes.len() as u64);
-        let (words, tail) = bytes.as_chunks::<8>();
-        let (quads, rem_words) = words.as_chunks::<4>();
-        if !quads.is_empty() {
-            let mut a = self.h1;
-            let mut b = self.h2;
-            let mut c = self.h1.wrapping_add(Self::K2);
-            let mut d = self.h2.wrapping_add(Self::K3);
-            for &[w0, w1, w2, w3] in quads {
-                a = (a ^ u64::from_le_bytes(w0))
-                    .wrapping_mul(Self::K1)
-                    .rotate_left(27);
-                b = (b ^ u64::from_le_bytes(w1))
-                    .wrapping_mul(Self::K2)
-                    .rotate_left(31);
-                c = (c ^ u64::from_le_bytes(w2))
-                    .wrapping_mul(Self::K3)
-                    .rotate_left(29);
-                d = (d ^ u64::from_le_bytes(w3))
-                    .wrapping_mul(Self::K1)
-                    .rotate_left(33);
-            }
-            self.h1 = a;
-            self.h2 = b;
-            self.mix_u64(c);
-            self.mix_u64(d);
-        }
-        for &word in rem_words {
-            self.mix_u64(u64::from_le_bytes(word));
-        }
-        if !tail.is_empty() {
-            let mut last = 0u64;
-            for (idx, &byte) in tail.iter().enumerate() {
-                last |= u64::from(byte) << (idx * 8);
-            }
-            self.mix_u64(last ^ ((tail.len() as u64) << 56));
-        }
-    }
-
-    fn write_opt_str(&mut self, value: Option<&str>) {
-        match value {
-            None => self.mix_u64(0),
-            Some(text) => {
-                self.mix_u64(1);
-                self.write_bytes(text.as_bytes());
-            }
-        }
-    }
-
-    fn write_json_value(&mut self, value: &serde_json::Value) {
-        match value {
-            serde_json::Value::Null => self.mix_u64(0x10),
-            serde_json::Value::Bool(b) => self.mix_u64(if *b { 0x11 } else { 0x12 }),
-            serde_json::Value::Number(num) => {
-                self.mix_u64(0x13);
-                self.write_bytes(num.to_string().as_bytes());
-            }
-            serde_json::Value::String(s) => {
-                self.mix_u64(0x14);
-                self.write_bytes(s.as_bytes());
-            }
-            serde_json::Value::Array(items) => {
-                self.mix_u64(0x15);
-                self.mix_u64(items.len() as u64);
-                for item in items {
-                    self.write_json_value(item);
-                }
-            }
-            serde_json::Value::Object(map) => {
-                self.mix_u64(0x16);
-                self.mix_u64(map.len() as u64);
-                for (key, val) in map {
-                    self.write_bytes(key.as_bytes());
-                    self.write_json_value(val);
-                }
-            }
-        }
-    }
-
-    fn finish(mut self) -> [u64; 2] {
-        self.h1 ^= self.h1 >> 30;
-        self.h1 = self.h1.wrapping_mul(Self::K2);
-        self.h1 ^= self.h1 >> 27;
-        self.h1 = self.h1.wrapping_mul(Self::K3);
-        self.h1 ^= self.h1 >> 31;
-
-        self.h2 ^= self.h2 >> 30;
-        self.h2 = self.h2.wrapping_mul(Self::K3);
-        self.h2 ^= self.h2 >> 27;
-        self.h2 = self.h2.wrapping_mul(Self::K2);
-        self.h2 ^= self.h2 >> 31;
-        [self.h1, self.h2]
-    }
-}
-
 #[derive(Debug, PartialEq)]
 pub(crate) enum ChatPrompt {
     Stored(String),
@@ -194,7 +73,7 @@ impl SessionPersistence {
                 title,
                 system_prompt,
             )?;
-            pending.push((session_id.to_string(), Some(watermark)));
+            pending.push((session_id.to_string(), watermark));
             Ok(())
         })
     }
@@ -258,7 +137,7 @@ impl SessionPersistence {
                 Self::insert_compressed_parent(tx, session_id, transcript)?;
             }
             capture(tx, session_id)?;
-            pending.push((session_id.to_string(), Some(watermark)));
+            pending.push((session_id.to_string(), watermark));
             Ok(())
         })
     }
@@ -349,9 +228,9 @@ impl SessionPersistence {
             )
             .map_err(|e| AgentError::Io(format!("Failed to save prompt settings: {e}")))?;
             if let Some(moved) = moved_id {
-                pending.push((moved, None));
+                pending.push((moved, WatermarkUpdate::Remove));
             }
-            pending.push((session_id.to_string(), Some(watermark)));
+            pending.push((session_id.to_string(), watermark));
             Ok(())
         })
     }
@@ -417,6 +296,7 @@ impl SessionPersistence {
             let tx_dv = Self::data_version(&tx).ok();
             if tx_dv.is_none() || pooled.watermark_data_version != tx_dv {
                 pooled.watermarks.clear();
+                pooled.total_watermark_bytes = 0;
             }
             let mut pending: WatermarkUpdates = Vec::new();
             write(&tx, &pooled.watermarks, &mut pending)?;
@@ -424,12 +304,7 @@ impl SessionPersistence {
                 .map_err(|e| AgentError::Io(format!("Failed to commit session write: {e}")))?;
             pooled.watermark_data_version = tx_dv;
             for (sid, update) in pending {
-                match update {
-                    Some(watermark) => pooled.record_watermark(sid, watermark),
-                    None => {
-                        pooled.watermarks.remove(&sid);
-                    }
-                }
+                pooled.apply_watermark_update(sid, update);
             }
             Ok(())
         })
@@ -529,7 +404,7 @@ impl SessionPersistence {
         platform: Option<&str>,
         title: Option<&str>,
         system_prompt: Option<&str>,
-    ) -> Result<PrefixWatermark, AgentError> {
+    ) -> Result<WatermarkUpdate, AgentError> {
         Self::upsert_session_row(
             conn,
             session_id,
@@ -890,7 +765,7 @@ impl SessionPersistence {
                 record,
             )?;
             if outcome.is_some() {
-                pooled.watermarks.remove(session_id);
+                pooled.clear_watermarks();
             }
             Ok(outcome)
         })
@@ -1077,44 +952,10 @@ impl SessionPersistence {
                     AgentError::Io(format!("Failed to update restored session row: {e}"))
                 })?;
             if restored > 0 {
-                pooled.watermarks.remove(session_id);
+                pooled.remove_watermark(session_id);
             }
             Ok(restored)
         })
-    }
-
-    fn message_fingerprint(message: &Message) -> [u64; 2] {
-        let mut hasher = MessageHasher::new();
-        hasher.mix_u64(match message.role {
-            MessageRole::System => 1,
-            MessageRole::User => 2,
-            MessageRole::Assistant => 3,
-            MessageRole::Tool => 4,
-        });
-        hasher.write_opt_str(message.content.as_deref());
-        hasher.write_opt_str(message.tool_call_id.as_deref());
-        hasher.write_opt_str(message.name.as_deref());
-        match &message.tool_calls {
-            None => hasher.mix_u64(0),
-            Some(calls) => {
-                hasher.mix_u64(1);
-                hasher.mix_u64(calls.len() as u64);
-                for tc in calls {
-                    hasher.write_bytes(tc.id.as_bytes());
-                    hasher.write_bytes(tc.function.name.as_bytes());
-                    hasher.write_bytes(tc.function.arguments.as_bytes());
-                    match &tc.extra_content {
-                        None => hasher.mix_u64(0),
-                        Some(extra) => {
-                            hasher.mix_u64(1);
-                            hasher.write_json_value(extra);
-                        }
-                    }
-                }
-            }
-        }
-        hasher.write_opt_str(message.reasoning_content.as_deref());
-        hasher.finish()
     }
 
     /// Incrementally sync active session messages, preserving any matching prefix.
@@ -1127,23 +968,23 @@ impl SessionPersistence {
         Ok(())
     }
 
-    /// Incrementally sync active session messages using a verified in-memory prefix
-    /// watermark when available, falling back to full SQLite prefix comparison on
+    /// Incrementally sync active session messages using an exact in-memory prefix
+    /// cache when available, falling back to full SQLite prefix comparison on
     /// any divergence, truncation, or DB state mismatch.
     fn flush_messages_to_session_db_cached(
         conn: &rusqlite::Connection,
         session_id: &str,
         messages: &[Message],
         existing_watermark: Option<&PrefixWatermark>,
-    ) -> Result<PrefixWatermark, AgentError> {
+    ) -> Result<WatermarkUpdate, AgentError> {
         if let Some(wm) = existing_watermark {
-            let prefix_len = wm.fingerprints.len();
+            let prefix_len = wm.messages.len();
             if messages.len() >= prefix_len
                 && wm
-                    .fingerprints
+                    .messages
                     .iter()
                     .zip(messages.iter())
-                    .all(|(expected, msg)| *expected == Self::message_fingerprint(msg))
+                    .all(|(expected, msg)| expected.matches(msg))
             {
                 let (db_count, db_max_id): (i64, i64) = {
                     let mut stmt = conn
@@ -1162,21 +1003,27 @@ impl SessionPersistence {
                 };
                 if db_count == prefix_len as i64 && db_max_id == wm.max_id {
                     if messages.len() == prefix_len {
-                        return Ok(wm.clone());
+                        return Ok(WatermarkUpdate::Unchanged);
                     }
+                    let tail = &messages[prefix_len..];
                     let now = hermes_core::time::now_rfc3339();
                     let last_id = Self::insert_messages_returning_last_id(
                         conn,
                         session_id,
-                        messages[prefix_len..].iter().map(|msg| (msg, now.as_str())),
+                        tail.iter().map(|msg| (msg, now.as_str())),
                     )?;
-                    let mut fingerprints = wm.fingerprints.clone();
-                    fingerprints
-                        .extend(messages[prefix_len..].iter().map(Self::message_fingerprint));
-                    return Ok(PrefixWatermark {
-                        fingerprints,
+                    let added_bytes: usize = tail
+                        .iter()
+                        .map(PersistedMessage::message_approx_bytes)
+                        .sum();
+                    if wm.approx_bytes.saturating_add(added_bytes) > MAX_WATERMARK_BYTES {
+                        return Ok(WatermarkUpdate::Remove);
+                    }
+                    let added = tail.iter().map(PersistedMessage::from_message).collect();
+                    return Ok(WatermarkUpdate::Append {
+                        added,
+                        added_bytes,
                         max_id: last_id.unwrap_or(wm.max_id),
-                        last_used: 0,
                     });
                 }
             }
@@ -1197,12 +1044,11 @@ impl SessionPersistence {
         } else {
             last_matched_id
         };
-        let fingerprints = messages.iter().map(Self::message_fingerprint).collect();
-        Ok(PrefixWatermark {
-            fingerprints,
+        Ok(WatermarkUpdate::Replace(PrefixWatermark::from_messages(
+            messages,
             max_id,
-            last_used: 0,
-        })
+            MAX_WATERMARK_BYTES,
+        )))
     }
 
     fn trim_diverged_active_messages_with_last_id(

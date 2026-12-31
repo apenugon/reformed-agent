@@ -115,18 +115,123 @@ pub fn persist_gateway_result<'a>(
 }
 
 const MAX_WATERMARK_SESSIONS: usize = 64;
+const MAX_WATERMARK_BYTES: usize = 16 * 1024 * 1024;
 
-type WatermarkUpdates = Vec<(String, Option<PrefixWatermark>)>;
+type WatermarkUpdates = Vec<(String, WatermarkUpdate)>;
+
+fn json_approx_bytes(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::String(s) => s.len() + 24,
+        serde_json::Value::Array(items) => 24 + items.iter().map(json_approx_bytes).sum::<usize>(),
+        serde_json::Value::Object(map) => {
+            32 + map
+                .iter()
+                .map(|(k, v)| k.len() + 24 + json_approx_bytes(v))
+                .sum::<usize>()
+        }
+        _ => 16,
+    }
+}
+
+/// Persisted message fields mirrored in memory for exact, collision-free prefix
+/// verification without re-reading historical SQLite rows.
+#[derive(Debug, Clone, PartialEq)]
+struct PersistedMessage {
+    role: MessageRole,
+    content: Option<String>,
+    tool_call_id: Option<String>,
+    name: Option<String>,
+    tool_calls: Option<Vec<hermes_core::ToolCall>>,
+    reasoning_content: Option<String>,
+}
+
+impl PersistedMessage {
+    fn from_message(msg: &Message) -> Self {
+        Self {
+            role: msg.role,
+            content: msg.content.clone(),
+            tool_call_id: msg.tool_call_id.clone(),
+            name: msg.name.clone(),
+            tool_calls: msg.tool_calls.clone(),
+            reasoning_content: msg.reasoning_content.clone(),
+        }
+    }
+
+    #[inline]
+    fn matches(&self, msg: &Message) -> bool {
+        self.role == msg.role
+            && self.content == msg.content
+            && self.tool_call_id == msg.tool_call_id
+            && self.name == msg.name
+            && self.tool_calls == msg.tool_calls
+            && self.reasoning_content == msg.reasoning_content
+    }
+
+    fn message_approx_bytes(msg: &Message) -> usize {
+        std::mem::size_of::<Self>()
+            + msg.content.as_ref().map_or(0, String::len)
+            + msg.tool_call_id.as_ref().map_or(0, String::len)
+            + msg.name.as_ref().map_or(0, String::len)
+            + msg.reasoning_content.as_ref().map_or(0, String::len)
+            + msg.tool_calls.as_ref().map_or(0, |calls| {
+                calls
+                    .iter()
+                    .map(|tc| {
+                        std::mem::size_of::<hermes_core::ToolCall>()
+                            + tc.id.len()
+                            + tc.function.name.len()
+                            + tc.function.arguments.len()
+                            + tc.extra_content.as_ref().map_or(0, json_approx_bytes)
+                    })
+                    .sum()
+            })
+    }
+}
+
+#[derive(Debug)]
+enum WatermarkUpdate {
+    Remove,
+    Unchanged,
+    Append {
+        added: Vec<PersistedMessage>,
+        added_bytes: usize,
+        max_id: i64,
+    },
+    Replace(Option<PrefixWatermark>),
+}
 
 /// Cached active-prefix watermark for one session written through this handle.
 #[derive(Debug, Clone)]
 struct PrefixWatermark {
-    /// Per-message 128-bit fingerprints for all active rows in ascending `id` order.
-    fingerprints: Vec<[u64; 2]>,
+    /// Exact persisted fields for all active rows in ascending `id` order.
+    messages: Vec<PersistedMessage>,
+    /// Approximate memory footprint of `messages` for strict LRU byte capping.
+    approx_bytes: usize,
     /// Maximum active `messages.id` stored for this session (`0` when empty).
     max_id: i64,
     /// Monotonic usage counter for bounded LRU eviction.
     last_used: u64,
+}
+
+impl PrefixWatermark {
+    fn from_messages(messages: &[Message], max_id: i64, max_bytes: usize) -> Option<Self> {
+        let mut approx_bytes = 0usize;
+        for msg in messages {
+            approx_bytes = approx_bytes.saturating_add(PersistedMessage::message_approx_bytes(msg));
+            if approx_bytes > max_bytes {
+                return None;
+            }
+        }
+        Some(Self {
+            messages: messages
+                .iter()
+                .map(PersistedMessage::from_message)
+                .collect(),
+            approx_bytes,
+            max_id,
+            last_used: 0,
+        })
+    }
 }
 
 /// Platform file identity used to detect out-of-band DB deletion or unlink+replace.
@@ -137,7 +242,14 @@ struct FileIdentity {
     ino: u64,
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    creation_time: u64,
+    attributes: u32,
+}
+
+#[cfg(not(any(unix, windows)))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileIdentity;
 
@@ -151,7 +263,15 @@ fn current_file_identity(path: &Path) -> Option<FileIdentity> {
             ino: meta.ino(),
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        Some(FileIdentity {
+            creation_time: meta.creation_time(),
+            attributes: meta.file_attributes(),
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = meta;
         Some(FileIdentity)
@@ -170,30 +290,100 @@ struct PooledDb {
     wal_synchronous_normal: bool,
     /// Per-session active-message prefix watermarks valid while `data_version` matches.
     watermarks: HashMap<String, PrefixWatermark>,
+    total_watermark_bytes: usize,
     watermark_clock: u64,
 }
 
 impl PooledDb {
-    fn record_watermark(&mut self, session_id: String, mut watermark: PrefixWatermark) {
-        self.watermark_clock = self.watermark_clock.wrapping_add(1);
-        watermark.last_used = self.watermark_clock;
-        if self.watermarks.len() >= MAX_WATERMARK_SESSIONS
-            && !self.watermarks.contains_key(&session_id)
+    fn remove_watermark(&mut self, session_id: &str) {
+        if let Some(old) = self.watermarks.remove(session_id) {
+            self.total_watermark_bytes =
+                self.total_watermark_bytes.saturating_sub(old.approx_bytes);
+        }
+    }
+
+    fn evict_watermarks_to_budget(&mut self, keep_session_id: &str) {
+        while self.watermarks.len() > MAX_WATERMARK_SESSIONS
+            || (self.total_watermark_bytes > MAX_WATERMARK_BYTES && self.watermarks.len() > 1)
         {
-            if let Some(oldest_key) = self
+            let Some(oldest_key) = self
                 .watermarks
                 .iter()
+                .filter(|(k, _)| k.as_str() != keep_session_id)
                 .min_by_key(|(_, entry)| entry.last_used)
                 .map(|(key, _)| key.clone())
-            {
-                self.watermarks.remove(&oldest_key);
+            else {
+                break;
+            };
+            self.remove_watermark(&oldest_key);
+        }
+    }
+
+    fn append_watermark(
+        &mut self,
+        session_id: String,
+        added: Vec<PersistedMessage>,
+        added_bytes: usize,
+        max_id: i64,
+    ) {
+        let exceeds = self
+            .watermarks
+            .get(&session_id)
+            .is_some_and(|wm| wm.approx_bytes.saturating_add(added_bytes) > MAX_WATERMARK_BYTES);
+        if exceeds {
+            self.remove_watermark(&session_id);
+            return;
+        }
+        if let Some(wm) = self.watermarks.get_mut(&session_id) {
+            wm.messages.extend(added);
+            wm.approx_bytes = wm.approx_bytes.saturating_add(added_bytes);
+            wm.max_id = max_id;
+            self.watermark_clock = self.watermark_clock.wrapping_add(1);
+            wm.last_used = self.watermark_clock;
+            self.total_watermark_bytes = self.total_watermark_bytes.saturating_add(added_bytes);
+            self.evict_watermarks_to_budget(&session_id);
+        }
+    }
+
+    fn replace_watermark(&mut self, session_id: String, mut watermark: PrefixWatermark) {
+        self.remove_watermark(&session_id);
+        if watermark.approx_bytes > MAX_WATERMARK_BYTES {
+            return;
+        }
+        self.watermark_clock = self.watermark_clock.wrapping_add(1);
+        watermark.last_used = self.watermark_clock;
+        self.total_watermark_bytes = self
+            .total_watermark_bytes
+            .saturating_add(watermark.approx_bytes);
+        self.watermarks.insert(session_id.clone(), watermark);
+        self.evict_watermarks_to_budget(&session_id);
+    }
+
+    fn apply_watermark_update(&mut self, session_id: String, update: WatermarkUpdate) {
+        match update {
+            WatermarkUpdate::Remove | WatermarkUpdate::Replace(None) => {
+                self.remove_watermark(&session_id);
+            }
+            WatermarkUpdate::Unchanged => {
+                self.watermark_clock = self.watermark_clock.wrapping_add(1);
+                if let Some(wm) = self.watermarks.get_mut(&session_id) {
+                    wm.last_used = self.watermark_clock;
+                }
+            }
+            WatermarkUpdate::Append {
+                added,
+                added_bytes,
+                max_id,
+            } => self.append_watermark(session_id, added, added_bytes, max_id),
+            WatermarkUpdate::Replace(Some(watermark)) => {
+                self.replace_watermark(session_id, watermark);
             }
         }
-        self.watermarks.insert(session_id, watermark);
     }
 
     fn clear_watermarks(&mut self) {
         self.watermarks.clear();
+        self.total_watermark_bytes = 0;
         self.watermark_data_version = None;
     }
 }
@@ -771,17 +961,6 @@ impl SessionPersistence {
         }
     }
 
-    fn should_evict_result<T>(result: &Result<T, AgentError>) -> bool {
-        let Err(AgentError::Io(message)) = result else {
-            return false;
-        };
-        let lower = message.to_ascii_lowercase();
-        Self::is_malformed_db_error_message(&lower)
-            || lower.contains("not a database")
-            || lower.contains("disk i/o error")
-            || lower.contains("unable to open database")
-    }
-
     /// Path to the SQLite session database.
     pub fn db_path(&self) -> &Path {
         &self.db_path
@@ -1175,6 +1354,7 @@ impl SessionPersistence {
             watermark_data_version: dv,
             wal_synchronous_normal,
             watermarks: HashMap::new(),
+            total_watermark_bytes: 0,
             watermark_clock: 0,
         }))
     }
@@ -1192,27 +1372,38 @@ impl SessionPersistence {
         }
     }
 
+    /// Take the pooled connection out of the mutex slot while `op` runs so any
+    /// error, panic, or uncommitted transaction (`!is_autocommit()`) drops the
+    /// handle immediately, rolling back uncommitted work and clearing all
+    /// watermarks before releasing the lock.
+    fn run_with_pooled<T>(
+        guard: &mut std::sync::MutexGuard<'_, Option<PooledDb>>,
+        op: impl FnOnce(&mut PooledDb) -> Result<T, AgentError>,
+    ) -> Result<T, AgentError> {
+        let mut pooled = guard.take().expect("pooled db must be initialized");
+        let res = op(&mut pooled);
+        if res.is_ok() && pooled.conn.is_autocommit() {
+            **guard = Some(pooled);
+        }
+        res
+    }
+
     fn with_ensured_db_inner<T>(
         &self,
         allow_repair: bool,
         op: impl FnOnce(&mut PooledDb) -> Result<T, AgentError>,
     ) -> Result<T, AgentError> {
         let mut guard = self.lock_pool();
-        let res = match self.ensure_db_locked(&mut guard) {
-            Ok(pooled) => op(pooled),
-            Err(err) if allow_repair => {
-                drop(guard);
-                self.repair_after_malformed(err)?;
-                guard = self.lock_pool();
-                let pooled = self.ensure_db_locked(&mut guard)?;
-                op(pooled)
+        if let Err(err) = self.ensure_db_locked(&mut guard) {
+            if !allow_repair {
+                return Err(err);
             }
-            Err(err) => return Err(err),
-        };
-        if Self::should_evict_result(&res) {
-            *guard = None;
+            drop(guard);
+            self.repair_after_malformed(err)?;
+            guard = self.lock_pool();
+            self.ensure_db_locked(&mut guard)?;
         }
-        res
+        Self::run_with_pooled(&mut guard, op)
     }
 
     fn with_ensured_db<T>(
@@ -1243,17 +1434,17 @@ impl SessionPersistence {
         if !reusable {
             *guard = None;
         }
-        if let Some(pooled) = guard.as_ref() {
+        if let Some(pooled) = guard.take() {
             let res = op(&pooled.conn);
-            if Self::should_evict_result(&res) {
-                *guard = None;
+            if res.is_ok() && pooled.conn.is_autocommit() {
+                *guard = Some(pooled);
             }
             return res;
         }
         let conn = Self::connect(&self.db_path)
             .map_err(|e| AgentError::Io(format!("{open_err_prefix}: {e}")))?;
         let res = op(&conn);
-        if res.is_ok() {
+        if res.is_ok() && conn.is_autocommit() {
             let file_id = current_file_identity(&self.db_path);
             let wal_synchronous_normal = conn
                 .query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
@@ -1266,6 +1457,7 @@ impl SessionPersistence {
                 watermark_data_version: None,
                 wal_synchronous_normal,
                 watermarks: HashMap::new(),
+                total_watermark_bytes: 0,
                 watermark_clock: 0,
             });
         }
@@ -1717,12 +1909,8 @@ impl SessionPersistence {
                 Ok::<_, rusqlite::Error>(())
             })
         });
-        if !deleted.is_empty() {
-            if let Some(pooled) = self.lock_pool().as_mut() {
-                for sid in &deleted {
-                    pooled.watermarks.remove(sid);
-                }
-            }
+        if !deleted.is_empty() || outcome.is_err() {
+            self.evict_pooled_connection();
         }
         // Committed batches stay deleted whatever happened later, so their caches go too.
         let home = self.sessions_dir.parent().expect("sessions dir has parent");
@@ -1973,28 +2161,31 @@ impl SessionPersistence {
             return Ok(false);
         }
         let deleted = self.with_ensured_db(|pooled| {
-            let mut stmt = pooled
-                .conn
-                .prepare_cached(
-                    "DELETE FROM sessions
-                     WHERE id = ?1
-                       AND NULLIF(TRIM(title), '') IS NULL
-                       AND NOT EXISTS (
-                           SELECT 1 FROM messages
-                           WHERE messages.session_id = sessions.id
-                       )
-                       AND NOT EXISTS (
-                           SELECT 1 FROM sessions child
-                           WHERE child.parent_session_id = sessions.id
-                       )",
-                )
-                .map_err(|e| AgentError::Io(format!("Failed to delete empty session row: {e}")))?;
-            let removed = stmt
-                .execute(rusqlite::params![session_id])
-                .map_err(|e| AgentError::Io(format!("Failed to delete empty session row: {e}")))?
-                > 0;
+            let removed = {
+                let mut stmt = pooled
+                    .conn
+                    .prepare_cached(
+                        "DELETE FROM sessions
+                         WHERE id = ?1
+                           AND NULLIF(TRIM(title), '') IS NULL
+                           AND NOT EXISTS (
+                               SELECT 1 FROM messages
+                               WHERE messages.session_id = sessions.id
+                           )
+                           AND NOT EXISTS (
+                               SELECT 1 FROM sessions child
+                               WHERE child.parent_session_id = sessions.id
+                           )",
+                    )
+                    .map_err(|e| {
+                        AgentError::Io(format!("Failed to delete empty session row: {e}"))
+                    })?;
+                stmt.execute(rusqlite::params![session_id]).map_err(|e| {
+                    AgentError::Io(format!("Failed to delete empty session row: {e}"))
+                })? > 0
+            };
             if removed {
-                pooled.watermarks.remove(session_id);
+                pooled.remove_watermark(session_id);
             }
             Ok(removed)
         })?;

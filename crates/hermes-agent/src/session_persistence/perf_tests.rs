@@ -383,3 +383,106 @@ fn pooled_connection_handles_poison_eviction_and_windows_tempdir_cleanup() {
         .close()
         .expect("TempDir cleanup must succeed with zero leaked SQLite handles");
 }
+
+#[test]
+fn uncommitted_transaction_and_panic_evict_pooled_connection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionPersistence::new(tmp.path());
+    store
+        .persist_session("s1", &[Message::user("hello")], None, None, None, None)
+        .unwrap();
+
+    // Leaving an uncommitted transaction open on Ok must evict and roll back.
+    store
+        .with_ensured_db(|pooled| {
+            pooled
+                .conn
+                .execute_batch(
+                    "BEGIN IMMEDIATE; INSERT INTO state_meta (key, value) VALUES ('rogue', '1');",
+                )
+                .unwrap();
+            assert!(!pooled.conn.is_autocommit());
+            Ok(())
+        })
+        .unwrap();
+    assert!(store.lock_pool().is_none());
+    assert_eq!(store.get_meta("rogue").unwrap(), None);
+
+    // Same invariant for with_existing_conn (pooled then fresh handle).
+    for _ in 0..2 {
+        store
+            .with_existing_conn("open", |conn| {
+                conn.execute_batch(
+                    "BEGIN IMMEDIATE; INSERT INTO state_meta (key, value) VALUES ('rogue2', '2');",
+                )
+                .unwrap();
+                Ok(())
+            })
+            .unwrap();
+        assert!(store.lock_pool().is_none());
+    }
+    assert_eq!(store.get_meta("rogue2").unwrap(), None);
+
+    // Panic inside an open transaction must drop the connection immediately and roll back.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _: Result<(), AgentError> = store.with_ensured_db(|pooled| {
+            pooled
+                .conn
+                .execute_batch(
+                    "BEGIN IMMEDIATE; INSERT INTO state_meta (key, value) VALUES ('panicked', '3');",
+                )
+                .unwrap();
+            panic!("simulated panic during transaction");
+        });
+    }));
+    assert!(store.lock_pool().is_none());
+    assert_eq!(store.get_meta("panicked").unwrap(), None);
+    assert_eq!(store.load_session("s1").unwrap().len(), 1);
+}
+
+#[test]
+fn failed_transaction_evicts_pool_and_clears_watermarks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionPersistence::new(tmp.path());
+    let initial = vec![Message::user("turn 1"), Message::assistant("reply 1")];
+    store
+        .persist_session("tx-fail", &initial, Some("gpt-5"), Some("cli"), None, None)
+        .unwrap();
+    assert!(store
+        .lock_pool()
+        .as_ref()
+        .is_some_and(|p| p.watermarks.contains_key("tx-fail")));
+
+    let next = vec![
+        Message::user("turn 1"),
+        Message::assistant("reply 1"),
+        Message::user("should rollback"),
+    ];
+    let err = store
+        .persist_session_with_capture(
+            "tx-fail",
+            &[],
+            &next,
+            Some("gpt-5"),
+            Some("cli"),
+            None,
+            |_, _| Err(AgentError::Io("capture hook failed".into())),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("capture hook failed"));
+    assert!(store.lock_pool().is_none());
+    assert_eq!(store.load_session("tx-fail").unwrap(), initial);
+
+    let replacement = vec![Message::user("turn 1"), Message::assistant("new reply")];
+    store
+        .persist_session(
+            "tx-fail",
+            &replacement,
+            Some("gpt-5"),
+            Some("cli"),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(store.load_session("tx-fail").unwrap(), replacement);
+}
