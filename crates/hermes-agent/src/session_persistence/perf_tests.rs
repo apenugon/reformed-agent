@@ -247,16 +247,14 @@ fn explain_query_plan_uses_secondary_indexes_for_hot_queries() {
 }
 
 #[test]
-fn wal_mode_configures_synchronous_normal_while_delete_mode_preserves_full() {
+fn wal_and_delete_modes_keep_full_synchronous_writes() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionPersistence::new(tmp.path());
     store.ensure_db().unwrap();
 
-    // Default DELETE mode preserves SQLite's FULL synchronous durability (2).
     {
         let guard = store.lock_pool();
         let pooled = guard.as_ref().expect("pool initialized");
-        assert!(!pooled.wal_synchronous_normal);
         let sync_mode: i64 = pooled
             .conn
             .query_row("PRAGMA synchronous", [], |row| row.get(0))
@@ -264,8 +262,6 @@ fn wal_mode_configures_synchronous_normal_while_delete_mode_preserves_full() {
         assert_eq!(sync_mode, 2);
     }
 
-    // Switching the database to WAL mode externally causes the next ensured operation to
-    // detect data_version change, reopen, and configure synchronous = NORMAL (1).
     let ext = Connection::open(store.db_path()).unwrap();
     let mode: String = ext
         .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
@@ -289,12 +285,11 @@ fn wal_mode_configures_synchronous_normal_while_delete_mode_preserves_full() {
     {
         let guard = store.lock_pool();
         let pooled = guard.as_ref().expect("pool initialized");
-        assert!(pooled.wal_synchronous_normal);
         let sync_mode: i64 = pooled
             .conn
             .query_row("PRAGMA synchronous", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(sync_mode, 1);
+        assert_eq!(sync_mode, 2);
     }
 
     // Also exercise prune_sessions when the database is in WAL mode.
@@ -316,6 +311,37 @@ fn wal_mode_configures_synchronous_normal_while_delete_mode_preserves_full() {
             .request_count,
         5
     );
+}
+
+#[test]
+fn wal_pruning_keeps_full_synchronous_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionPersistence::new(tmp.path());
+    store.ensure_db().unwrap();
+    let conn = Connection::open(store.db_path()).unwrap();
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    conn.execute(
+        "INSERT INTO sessions (id, created_at, updated_at) VALUES ('old', ?1, ?1)",
+        ["2000-01-01T00:00:00Z"],
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut sync = None;
+    let removed = store
+        .prune_sessions_in_batches(30, 1, |_, writer| {
+            sync = Some(
+                writer
+                    .query_row("PRAGMA synchronous", [], |row| row.get::<_, i64>(0))
+                    .unwrap(),
+            );
+        })
+        .unwrap();
+    assert_eq!(removed, 1);
+    assert_eq!(sync, Some(2));
 }
 
 #[test]

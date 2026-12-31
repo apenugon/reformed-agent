@@ -286,8 +286,6 @@ struct PooledDb {
     schema_data_version: Option<i64>,
     /// `PRAGMA data_version` observed when `watermarks` were last synchronized.
     watermark_data_version: Option<i64>,
-    /// Whether `PRAGMA synchronous = NORMAL` was applied for a WAL-mode database.
-    wal_synchronous_normal: bool,
     /// Per-session active-message prefix watermarks valid while `data_version` matches.
     watermarks: HashMap<String, PrefixWatermark>,
     total_watermark_bytes: usize,
@@ -952,15 +950,6 @@ impl SessionPersistence {
         conn.query_row("PRAGMA data_version", [], |row| row.get(0))
     }
 
-    fn configure_wal_synchronous(conn: &rusqlite::Connection, journal_mode: &str) -> bool {
-        if journal_mode.eq_ignore_ascii_case("wal") {
-            let _ = conn.execute_batch("PRAGMA synchronous = NORMAL");
-            true
-        } else {
-            false
-        }
-    }
-
     /// Path to the SQLite session database.
     pub fn db_path(&self) -> &Path {
         &self.db_path
@@ -1320,18 +1309,13 @@ impl SessionPersistence {
         let conn = Self::connect(&self.db_path)
             .map_err(|e| AgentError::Io(format!("Failed to open sessions db: {e}")))?;
 
-        let journal_mode =
-            match conn.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0)) {
-                Ok(mode) => Some(mode),
-                Err(err) => {
-                    if Self::is_malformed_sqlite_error(&err) {
-                        return Err(AgentError::Io(format!(
-                            "sessions db schema malformed before initialization: {err}"
-                        )));
-                    }
-                    None
-                }
-            };
+        if let Err(err) = conn.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0)) {
+            if Self::is_malformed_sqlite_error(&err) {
+                return Err(AgentError::Io(format!(
+                    "sessions db schema malformed before initialization: {err}"
+                )));
+            }
+        }
 
         let fts_handled = if Self::base_schema_ready(&conn).map_err(Self::schema_io_err)? {
             false
@@ -1342,9 +1326,6 @@ impl SessionPersistence {
             Self::ensure_fts_schema(&conn, &self.db_path)?;
         }
 
-        let wal_synchronous_normal = journal_mode
-            .as_deref()
-            .is_some_and(|mode| Self::configure_wal_synchronous(&conn, mode));
         let dv = Self::data_version(&conn).ok();
         let file_id = current_file_identity(&self.db_path);
         Ok(slot.insert(PooledDb {
@@ -1352,7 +1333,6 @@ impl SessionPersistence {
             file_id,
             schema_data_version: dv,
             watermark_data_version: dv,
-            wal_synchronous_normal,
             watermarks: HashMap::new(),
             total_watermark_bytes: 0,
             watermark_clock: 0,
@@ -1446,16 +1426,11 @@ impl SessionPersistence {
         let res = op(&conn);
         if res.is_ok() && conn.is_autocommit() {
             let file_id = current_file_identity(&self.db_path);
-            let wal_synchronous_normal = conn
-                .query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
-                .ok()
-                .is_some_and(|mode| Self::configure_wal_synchronous(&conn, &mode));
             *guard = Some(PooledDb {
                 conn,
                 file_id,
                 schema_data_version: None,
                 watermark_data_version: None,
-                wal_synchronous_normal,
                 watermarks: HashMap::new(),
                 total_watermark_bytes: 0,
                 watermark_clock: 0,
@@ -1860,7 +1835,7 @@ impl SessionPersistence {
         batch_size: usize,
         mut before_batch: impl FnMut(usize, &rusqlite::Connection),
     ) -> Result<u64, AgentError> {
-        let wal_normal = self.with_ensured_db(|pooled| Ok(pooled.wal_synchronous_normal))?;
+        self.ensure_db()?;
         // No session predates the earliest instant, so a longer window stops
         // there instead of overflowing.
         let cutoff = hermes_core::time::rfc3339(
@@ -1870,9 +1845,6 @@ impl SessionPersistence {
         );
         let mut conn = Self::connect(&self.db_path)
             .map_err(|e| AgentError::Io(format!("Failed to open sessions db: {e}")))?;
-        if wal_normal {
-            let _ = conn.execute_batch("PRAGMA synchronous = NORMAL");
-        }
 
         let mut session_ids: Vec<String> = Vec::new();
         {
