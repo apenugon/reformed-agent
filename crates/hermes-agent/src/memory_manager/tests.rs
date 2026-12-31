@@ -102,6 +102,10 @@ mod tests {
                 .push(assistant_content.to_string());
         }
 
+        fn consumes_messages(&self) -> bool {
+            true
+        }
+
         fn sync_turn_with_messages(
             &self,
             user_content: &str,

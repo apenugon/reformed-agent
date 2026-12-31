@@ -2364,6 +2364,10 @@ async fn plain_and_streamed_runs_wait_for_their_session_end_hook() {
             "test-flush"
         }
 
+        fn consumes_session_end_messages(&self) -> bool {
+            true
+        }
+
         fn prepare_session_end(
             &self,
             messages: &[Value],

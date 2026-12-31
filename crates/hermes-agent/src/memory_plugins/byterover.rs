@@ -358,6 +358,10 @@ impl MemoryProviderPlugin for ByteRoverPlugin {
         });
     }
 
+    fn consumes_pre_compress_messages(&self) -> bool {
+        true
+    }
+
     fn on_pre_compress(&self, messages: &[Value]) -> String {
         if !self.auto_extract_enabled() {
             tracing::debug!(

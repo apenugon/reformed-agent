@@ -675,6 +675,18 @@ impl MemoryProviderPlugin for OpenVikingMemoryPlugin {
         // Recall is synchronous at turn start so it uses the current user query.
     }
 
+    fn consumes_messages(&self) -> bool {
+        true
+    }
+
+    fn consumes_session_end_messages(&self) -> bool {
+        false
+    }
+
+    fn consumes_pre_compress_messages(&self) -> bool {
+        false
+    }
+
     fn sync_turn(&self, user_content: &str, assistant_content: &str, session_id: &str) {
         self.sync_turn_with_messages(user_content, assistant_content, session_id, &[]);
     }

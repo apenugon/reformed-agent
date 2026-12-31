@@ -235,6 +235,10 @@ fn compaction_keeps_a_nonempty_memory_note_in_the_prompt() {
             "test-compression-memory"
         }
 
+        fn consumes_pre_compress_messages(&self) -> bool {
+            true
+        }
+
         fn on_pre_compress(&self, messages: &[Value]) -> String {
             *self.seen.lock().unwrap() = messages.to_vec();
             self.note.to_owned()
