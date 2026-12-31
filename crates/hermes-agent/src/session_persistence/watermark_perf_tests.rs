@@ -362,3 +362,110 @@ fn exact_prefix_watermark_detects_field_changes_and_enforces_byte_budget() {
     // Budget cap refuses to retain oversized transcripts without failing persistence.
     assert!(PrefixWatermark::from_messages(&[base], 1, 16).is_none());
 }
+
+#[test]
+fn pooled_db_auxiliary_paths_and_file_invalidation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionPersistence::new(tmp.path());
+    assert_eq!(store.fts_index_count().unwrap(), 2);
+
+    store
+        .persist_session(
+            "rec",
+            &[Message::user("hello")],
+            Some("gpt-5"),
+            Some("desktop"),
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(store
+        .update_session_lineage("rec", None, Some("done"), None, None)
+        .unwrap());
+    store
+        .recover_local_prompt(
+            "rec",
+            vec![Message::user("hello")],
+            "recovered".into(),
+            Some("gpt-5"),
+        )
+        .unwrap();
+    assert_eq!(store.load_session("rec").unwrap().len(), 2);
+
+    store.ensure_db().unwrap();
+    std::fs::remove_file(store.db_path()).unwrap();
+    assert!(!store.is_pooled_schema_current(&store.lock_pool()));
+
+    std::fs::write(store.db_path(), b"not a sqlite database").unwrap();
+    assert!(store.with_ensured_db_no_repair(|_| Ok(())).is_err());
+}
+
+#[test]
+fn watermark_budget_overflow_drops_cached_prefix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionPersistence::new(tmp.path());
+    store.ensure_db().unwrap();
+    {
+        let mut guard = store.lock_pool();
+        let pooled = guard.as_mut().expect("pool initialized");
+        let huge = PrefixWatermark {
+            messages: vec![PersistedMessage::from_message(&Message::user("x"))],
+            approx_bytes: MAX_WATERMARK_BYTES + 1,
+            max_id: 1,
+            last_used: 0,
+        };
+        pooled.replace_watermark("huge-replace".into(), huge);
+        assert!(!pooled.watermarks.contains_key("huge-replace"));
+
+        let small = PrefixWatermark::from_messages(&[Message::user("a")], 1, MAX_WATERMARK_BYTES)
+            .expect("fits budget");
+        pooled.replace_watermark("huge-append".into(), small);
+        pooled.append_watermark(
+            "huge-append".into(),
+            vec![PersistedMessage::from_message(&Message::user("b"))],
+            MAX_WATERMARK_BYTES + 1,
+            2,
+        );
+        assert!(!pooled.watermarks.contains_key("huge-append"));
+    }
+
+    let seed = [Message::user("seed")];
+    store
+        .persist_session("big-flush", &seed, Some("gpt-5"), Some("cli"), None, None)
+        .unwrap();
+    store
+        .lock_pool()
+        .as_mut()
+        .unwrap()
+        .watermarks
+        .get_mut("big-flush")
+        .unwrap()
+        .approx_bytes = MAX_WATERMARK_BYTES;
+    let grown = [Message::user("seed"), Message::assistant("overflow")];
+    store
+        .persist_session("big-flush", &grown, Some("gpt-5"), Some("cli"), None, None)
+        .unwrap();
+    assert!(store
+        .lock_pool()
+        .as_ref()
+        .is_some_and(|p| !p.watermarks.contains_key("big-flush")));
+}
+
+#[test]
+fn upsert_session_error_propagates_and_evicts_pool() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionPersistence::new(tmp.path());
+    store.ensure_db().unwrap();
+    let conn = Connection::open(store.db_path()).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER block_upsert BEFORE INSERT ON sessions
+         BEGIN SELECT RAISE(ABORT, 'upsert blocked'); END;",
+    )
+    .unwrap();
+    let err = store
+        .persist_session("blocked-id", &[Message::user("hi")], None, None, None, None)
+        .unwrap_err();
+    assert!(err.to_string().contains("upsert blocked"));
+    assert!(store.lock_pool().is_none());
+    conn.execute_batch("DROP TRIGGER block_upsert").unwrap();
+}

@@ -105,9 +105,7 @@ impl SessionPersistence {
                      ORDER BY id DESC
                      LIMIT ?2",
                 )
-                .map_err(|e| {
-                    AgentError::Io(format!("Failed to prepare request usage query: {e}"))
-                })?;
+                .map_err(Self::sql_io_err("Failed to prepare request usage query"))?;
             let rows = stmt
                 .query_map(params![session_id, cap], |row| {
                     Ok(RequestUsageRecord {
@@ -122,12 +120,10 @@ impl SessionPersistence {
                         created_at: row.get(8)?,
                     })
                 })
-                .map_err(|e| AgentError::Io(format!("Failed to query request usage: {e}")))?;
+                .map_err(Self::sql_io_err("Failed to query request usage"))?;
             let mut out = Vec::new();
             for row in rows {
-                out.push(
-                    row.map_err(|e| AgentError::Io(format!("Failed to read usage row: {e}")))?,
-                );
+                out.push(row.map_err(Self::sql_io_err("Failed to read usage row"))?);
             }
             Ok(out)
         })
@@ -146,29 +142,27 @@ impl SessionPersistence {
                      FROM request_usage
                      WHERE session_id = ?1",
                 )
-                .map_err(|e| {
-                    AgentError::Io(format!("Failed to prepare session usage summary: {e}"))
-                })?;
-            let mut rows = stmt.query(params![session_id]).map_err(|e| {
-                AgentError::Io(format!("Failed to query session usage summary: {e}"))
-            })?;
+                .map_err(Self::sql_io_err("Failed to prepare session usage summary"))?;
+            let mut rows = stmt
+                .query(params![session_id])
+                .map_err(Self::sql_io_err("Failed to query session usage summary"))?;
             let mut summary = SessionUsageSummary::default();
             while let Some(row) = rows
                 .next()
-                .map_err(|e| AgentError::Io(format!("Failed to read usage summary row: {e}")))?
+                .map_err(Self::sql_io_err("Failed to read usage summary row"))?
             {
                 let p: i64 = row
                     .get(0)
-                    .map_err(|e| AgentError::Io(format!("Failed to read prompt_tokens: {e}")))?;
-                let c: i64 = row.get(1).map_err(|e| {
-                    AgentError::Io(format!("Failed to read completion_tokens: {e}"))
-                })?;
-                let cr: i64 = row.get(2).map_err(|e| {
-                    AgentError::Io(format!("Failed to read cache_read_tokens: {e}"))
-                })?;
-                let cw: i64 = row.get(3).map_err(|e| {
-                    AgentError::Io(format!("Failed to read cache_write_tokens: {e}"))
-                })?;
+                    .map_err(Self::sql_io_err("Failed to read prompt_tokens"))?;
+                let c: i64 = row
+                    .get(1)
+                    .map_err(Self::sql_io_err("Failed to read completion_tokens"))?;
+                let cr: i64 = row
+                    .get(2)
+                    .map_err(Self::sql_io_err("Failed to read cache_read_tokens"))?;
+                let cw: i64 = row
+                    .get(3)
+                    .map_err(Self::sql_io_err("Failed to read cache_write_tokens"))?;
                 summary.request_count = summary.request_count.saturating_add(1);
                 summary.prompt_tokens = summary.prompt_tokens.saturating_add(nonneg_u64(p));
                 summary.completion_tokens = summary.completion_tokens.saturating_add(nonneg_u64(c));

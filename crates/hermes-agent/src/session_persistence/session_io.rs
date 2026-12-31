@@ -478,6 +478,36 @@ impl SessionPersistence {
         })
     }
 
+    fn prepare_update_session_model(
+        conn: &rusqlite::Connection,
+    ) -> rusqlite::Result<rusqlite::Statement<'_>> {
+        match conn.prepare(
+            "UPDATE sessions SET
+                model_config = CASE
+                    WHEN model_config IS NULL AND platform = 'desktop'
+                        AND system_prompt IS NOT NULL AND model IS NOT ?1
+                    THEN json_object('_legacy_prompt_model', model)
+                    ELSE model_config
+                END,
+                model = ?1, updated_at = ?2
+             WHERE id = ?3",
+        ) {
+            Err(_)
+                if matches!(
+                    Self::has_columns(
+                        conn,
+                        "sessions",
+                        &["platform", "system_prompt", "model_config"],
+                    ),
+                    Ok(false)
+                ) =>
+            {
+                conn.prepare("UPDATE sessions SET model = ?1, updated_at = ?2 WHERE id = ?3")
+            }
+            prepared => prepared,
+        }
+    }
+
     /// Update the persisted model for an existing session after a mid-session switch.
     ///
     /// This intentionally does not create a new session row: callers use it as a
@@ -485,45 +515,18 @@ impl SessionPersistence {
     /// already been persisted.
     pub fn update_session_model(&self, session_id: &str, model: &str) -> Result<bool, AgentError> {
         let model = model.trim();
-        if session_id.trim().is_empty() || model.is_empty() {
-            return Ok(false);
-        }
-        if !self.db_path.exists() {
+        if session_id.trim().is_empty() || model.is_empty() || !self.db_path.exists() {
             return Ok(false);
         }
         self.with_existing_conn("Failed to open sessions db", |conn| {
-            let update = match conn.prepare(
-                "UPDATE sessions SET
-                    model_config = CASE
-                        WHEN model_config IS NULL AND platform = 'desktop'
-                            AND system_prompt IS NOT NULL AND model IS NOT ?1
-                        THEN json_object('_legacy_prompt_model', model)
-                        ELSE model_config
-                    END,
-                    model = ?1, updated_at = ?2
-                 WHERE id = ?3",
-            ) {
-                Err(_)
-                    if matches!(
-                        Self::has_columns(
-                            conn,
-                            "sessions",
-                            &["platform", "system_prompt", "model_config"],
-                        ),
-                        Ok(false)
-                    ) =>
-                {
-                    conn.prepare("UPDATE sessions SET model = ?1, updated_at = ?2 WHERE id = ?3")
-                }
-                prepared => prepared,
-            };
-            match update.and_then(|mut stmt| {
+            let result = Self::prepare_update_session_model(conn).and_then(|mut stmt| {
                 stmt.execute(rusqlite::params![
                     model,
                     hermes_core::time::now_rfc3339(),
                     session_id
                 ])
-            }) {
+            });
+            match result {
                 Ok(changed) => Ok(changed > 0),
                 Err(rusqlite::Error::SqliteFailure(_, Some(message)))
                     if message.contains("no such table") =>
@@ -706,9 +709,7 @@ impl SessionPersistence {
                             row.get::<_, Option<String>>(2)?,
                         ))
                     })
-                    .map_err(|e| {
-                        AgentError::Io(format!("Failed to resolve compression tip: {e}"))
-                    })?;
+                    .map_err(Self::sql_io_err("Failed to resolve compression tip"))?;
                 let mut next = None;
                 for candidate in candidates {
                     let (child_id, model_config, platform) = candidate.map_err(|e| {
@@ -928,9 +929,7 @@ impl SessionPersistence {
                         content: row.get(1)?,
                     })
                 })
-                .map_err(|e| {
-                    AgentError::Io(format!("Failed to query recent user messages: {e}"))
-                })?;
+                .map_err(Self::sql_io_err("Failed to query recent user messages"))?;
             let mut out = Vec::new();
             for row in rows {
                 out.push(row.map_err(|e| {
@@ -976,9 +975,7 @@ impl SessionPersistence {
                     "UPDATE sessions SET message_count = ?1, updated_at = ?2 WHERE id = ?3",
                     rusqlite::params![active_count, hermes_core::time::now_rfc3339(), session_id],
                 )
-                .map_err(|e| {
-                    AgentError::Io(format!("Failed to update restored session row: {e}"))
-                })?;
+                .map_err(Self::sql_io_err("Failed to update restored session row"))?;
             if restored > 0 {
                 pooled.remove_watermark(session_id);
             }
@@ -1021,9 +1018,7 @@ impl SessionPersistence {
                              FROM messages
                              WHERE session_id = ?1 AND active = 1",
                         )
-                        .map_err(|e| {
-                            AgentError::Io(format!("Failed to sync session messages: {e}"))
-                        })?;
+                        .map_err(Self::sql_io_err("Failed to sync session messages"))?;
                     stmt.query_row(rusqlite::params![session_id], |row| {
                         Ok((row.get(0)?, row.get(1)?))
                     })

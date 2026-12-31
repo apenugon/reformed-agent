@@ -301,18 +301,17 @@ impl PooledDb {
     }
 
     fn evict_watermarks_to_budget(&mut self, keep_session_id: &str) {
-        while self.watermarks.len() > MAX_WATERMARK_SESSIONS
-            || (self.total_watermark_bytes > MAX_WATERMARK_BYTES && self.watermarks.len() > 1)
+        while let Some(oldest_key) = (self.watermarks.len() > MAX_WATERMARK_SESSIONS
+            || (self.total_watermark_bytes > MAX_WATERMARK_BYTES && self.watermarks.len() > 1))
+            .then(|| {
+                self.watermarks
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != keep_session_id)
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(key, _)| key.clone())
+            })
+            .flatten()
         {
-            let Some(oldest_key) = self
-                .watermarks
-                .iter()
-                .filter(|(k, _)| k.as_str() != keep_session_id)
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(key, _)| key.clone())
-            else {
-                break;
-            };
             self.remove_watermark(&oldest_key);
         }
     }
@@ -1233,6 +1232,10 @@ impl SessionPersistence {
         report
     }
 
+    fn sql_io_err(context: &'static str) -> impl FnOnce(rusqlite::Error) -> AgentError {
+        move |e| AgentError::Io(format!("{context}: {e}"))
+    }
+
     /// Number of queryable FTS indexes in the session database.
     pub fn fts_index_count(&self) -> Result<u32, AgentError> {
         self.with_ensured_db(|pooled| {
@@ -2062,16 +2065,17 @@ impl SessionPersistence {
         let mut deleted = false;
         if self.db_path.exists() {
             deleted = self.with_ensured_db(|pooled| {
-                let tx = pooled.conn.transaction().map_err(|e| {
-                    AgentError::Io(format!("Failed to open delete transaction: {e}"))
-                })?;
+                let tx = pooled
+                    .conn
+                    .transaction()
+                    .map_err(Self::sql_io_err("Failed to open delete transaction"))?;
                 let found: bool = tx
                     .query_row(
                         "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
                         rusqlite::params![session_id],
                         |row| row.get(0),
                     )
-                    .map_err(|e| AgentError::Io(format!("Failed to look up session: {e}")))?;
+                    .map_err(Self::sql_io_err("Failed to look up session"))?;
                 // As upstream, a session the store does not hold changes nothing there.
                 if found {
                     let failed = |e: rusqlite::Error| {
@@ -2086,9 +2090,8 @@ impl SessionPersistence {
                             tx.execute(sql, [&id]).map_err(failed)?;
                         }
                     }
-                    tx.commit().map_err(|e| {
-                        AgentError::Io(format!("Failed to commit session delete: {e}"))
-                    })?;
+                    tx.commit()
+                        .map_err(Self::sql_io_err("Failed to commit session delete"))?;
                     pooled.clear_watermarks();
                 }
                 Ok(found)
@@ -2149,12 +2152,10 @@ impl SessionPersistence {
                                WHERE child.parent_session_id = sessions.id
                            )",
                     )
-                    .map_err(|e| {
-                        AgentError::Io(format!("Failed to delete empty session row: {e}"))
-                    })?;
-                stmt.execute(rusqlite::params![session_id]).map_err(|e| {
-                    AgentError::Io(format!("Failed to delete empty session row: {e}"))
-                })? > 0
+                    .map_err(Self::sql_io_err("Failed to delete empty session row"))?;
+                stmt.execute(rusqlite::params![session_id])
+                    .map_err(Self::sql_io_err("Failed to delete empty session row"))?
+                    > 0
             };
             if removed {
                 pooled.remove_watermark(session_id);
