@@ -7,6 +7,7 @@
 //! `X-Tags: hermes-agent`. Incoming messages carrying that tag are skipped so a
 //! shared subscribe/publish topic cannot make the agent answer its own replies.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,7 +34,76 @@ pub const MAX_MESSAGE_LENGTH: usize = 4096;
 const DEDUP_WINDOW: Duration = Duration::from_secs(300);
 const DEDUP_MAX: usize = 1000;
 const STREAM_TIMEOUT_SECONDS: u64 = 90;
+const MAX_LINE_BUFFER_BYTES: usize = 1024 * 1024;
 const RECONNECT_SECS: &[u64] = &[2, 5, 10, 30, 60];
+
+/// Incremental newline-delimited byte accumulator with a per-line byte bound.
+///
+/// `bytes` stores only the already-scanned incomplete prefix of the current
+/// line, so each incoming chunk is scanned once (`O(N)` total across
+/// arbitrarily fragmented chunks) and complete lines within one chunk are
+/// borrowed without copying.
+struct LineBuffer {
+    bytes: Vec<u8>,
+    max_line_bytes: usize,
+}
+
+impl LineBuffer {
+    fn new(max_line_bytes: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            max_line_bytes,
+        }
+    }
+
+    fn next_line<'a>(&mut self, rest: &mut &'a [u8]) -> Result<Option<Cow<'a, str>>, GatewayError> {
+        let Some(pos) = rest.iter().position(|&byte| byte == b'\n') else {
+            let pending_len = self.bytes.len().saturating_add(rest.len());
+            if pending_len > self.max_line_bytes {
+                self.bytes.clear();
+                *rest = &[];
+                return Err(line_too_long_error(self.max_line_bytes));
+            }
+            self.bytes.extend_from_slice(rest);
+            *rest = &[];
+            return Ok(None);
+        };
+        let line_len = self.bytes.len().saturating_add(pos);
+        let (head, tail) = rest.split_at(pos);
+        *rest = &tail[1..];
+        if line_len > self.max_line_bytes {
+            self.bytes.clear();
+            return Err(line_too_long_error(self.max_line_bytes));
+        }
+        if self.bytes.is_empty() {
+            return Ok(Some(String::from_utf8_lossy(head)));
+        }
+        self.bytes.extend_from_slice(head);
+        let line = String::from_utf8_lossy(&self.bytes).into_owned();
+        self.bytes.clear();
+        Ok(Some(Cow::Owned(line)))
+    }
+}
+
+fn line_too_long_error(max_line_bytes: usize) -> GatewayError {
+    GatewayError::ConnectionFailed(format!(
+        "ntfy stream line exceeded maximum size of {max_line_bytes} bytes"
+    ))
+}
+
+fn parse_stream_line(raw_line: &str) -> Option<NtfyEvent> {
+    let line = raw_line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    match serde_json::from_str::<NtfyEvent>(line) {
+        Ok(event) => Some(event),
+        Err(e) => {
+            debug!("ntfy ignored malformed event line: {}", e);
+            None
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NtfyConfig {
@@ -339,7 +409,7 @@ impl NtfyAdapter {
         }
 
         let mut stream = response.bytes_stream();
-        let mut buffer = Vec::new();
+        let mut lines = LineBuffer::new(MAX_LINE_BUFFER_BYTES);
         while let Some(chunk) = stream.next().await {
             if !inner.base.is_running() {
                 break;
@@ -347,26 +417,14 @@ impl NtfyAdapter {
             let chunk =
                 chunk.map_err(|e| GatewayError::ConnectionFailed(format!("ntfy stream: {e}")))?;
             // A response chunk can end inside a UTF-8 character.
-            buffer.extend_from_slice(&chunk);
-            let mut remaining = buffer.as_slice();
-            while let Some(pos) = remaining.iter().position(|&byte| byte == b'\n') {
-                let line = String::from_utf8_lossy(&remaining[..pos]);
-                remaining = &remaining[pos + 1..];
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                match serde_json::from_str::<NtfyEvent>(line) {
-                    Ok(event) => {
-                        if let Err(e) = Self::process_event(inner.clone(), event).await {
-                            warn!("ntfy event dispatch failed: {}", e);
-                        }
+            let mut rest = chunk.as_ref();
+            while let Some(line) = lines.next_line(&mut rest)? {
+                if let Some(event) = parse_stream_line(&line) {
+                    if let Err(e) = Self::process_event(inner.clone(), event).await {
+                        warn!("ntfy event dispatch failed: {}", e);
                     }
-                    Err(e) => debug!("ntfy ignored malformed event line: {}", e),
                 }
             }
-            let consumed = buffer.len() - remaining.len();
-            buffer.drain(..consumed);
         }
         Ok(())
     }
@@ -802,6 +860,153 @@ mod tests {
         NtfyAdapter::consume_stream(adapter.inner.clone())
             .await
             .unwrap();
+    }
+
+    fn collect_chunked_lines(
+        buf: &mut LineBuffer,
+        payload: &[u8],
+        chunk_size: usize,
+    ) -> Result<Vec<String>, GatewayError> {
+        let mut out = Vec::new();
+        for chunk in payload.chunks(chunk_size) {
+            let mut rest = chunk;
+            while let Some(line) = buf.next_line(&mut rest)? {
+                out.push(line.into_owned());
+            }
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn line_buffer_delivers_multiline_and_single_chunk_parity() {
+        let mut buf = LineBuffer::new(32);
+        let mut empty = &[][..];
+        assert_eq!(buf.next_line(&mut empty).expect("empty chunk"), None);
+
+        // Combined chunk exceeds per-line cap, while every individual line fits.
+        let chunk = b"first\nsecond\r\n   \nfourth-line-fits\r\n";
+        let lines = collect_chunked_lines(&mut buf, chunk, chunk.len()).expect("multiline chunk");
+        assert_eq!(lines, ["first", "second\r", "   ", "fourth-line-fits\r"]);
+        assert!(buf.bytes.is_empty(), "buffer must be empty after newlines");
+    }
+
+    #[test]
+    fn line_buffer_handles_fragmented_utf8_crlf_and_large_payloads() {
+        for total_bytes in [16 * 1024, 64 * 1024, 256 * 1024] {
+            let prefix = r#"{"event":"message","id":"frag","message":"café🦀"#;
+            let suffix = "\"}\r\n";
+            let pad_len = total_bytes - prefix.len() - suffix.len();
+            let payload = format!("{prefix}{}{suffix}", "a".repeat(pad_len));
+            assert_eq!(payload.len(), total_bytes);
+            let expected_msg = format!("café🦀{}", "a".repeat(pad_len));
+
+            for chunk_size in [1, 8] {
+                let mut buf = LineBuffer::new(MAX_LINE_BUFFER_BYTES);
+                let lines = collect_chunked_lines(&mut buf, payload.as_bytes(), chunk_size)
+                    .expect("fragmented payload should succeed");
+                assert_eq!(lines.len(), 1, "one line ({total_bytes}B/{chunk_size}B)");
+                let event = parse_stream_line(&lines[0]).expect("valid ntfy JSON event");
+                assert_eq!(event.message.as_deref(), Some(expected_msg.as_str()));
+                assert!(buf.bytes.is_empty(), "buffer must reset after delivery");
+            }
+        }
+    }
+
+    #[test]
+    fn line_buffer_enforces_max_line_bytes_and_recovers_cleanly() {
+        let mut exact = LineBuffer::new(8);
+        let mut first = &b"12345678"[..];
+        assert_eq!(exact.next_line(&mut first).expect("exact prefix"), None);
+        let mut nl = &b"\n"[..];
+        let line = exact.next_line(&mut nl).expect("terminating newline");
+        assert_eq!(line.as_deref(), Some("12345678"));
+
+        let mut unterminated_single = LineBuffer::new(8);
+        let err = collect_chunked_lines(&mut unterminated_single, b"123456789", 9)
+            .expect_err("unterminated single chunk over cap");
+        assert!(err.to_string().contains("exceeded maximum size"), "{err}");
+        assert!(unterminated_single.bytes.is_empty());
+
+        let mut unterminated_dribbled = LineBuffer::new(8);
+        let err = collect_chunked_lines(&mut unterminated_dribbled, b"123456789", 1)
+            .expect_err("unterminated 1B chunks over cap");
+        assert!(err.to_string().contains("exceeded maximum size"), "{err}");
+        assert!(unterminated_dribbled.bytes.is_empty());
+
+        let mut mixed = LineBuffer::new(8);
+        let mut chunk = &b"ok\n123456789\n"[..];
+        let line = mixed.next_line(&mut chunk).expect("valid leading line");
+        assert_eq!(line.as_deref(), Some("ok"));
+        let err = mixed.next_line(&mut chunk).expect_err("oversized line");
+        assert!(err.to_string().contains("exceeded maximum size"), "{err}");
+        assert!(mixed.bytes.is_empty());
+    }
+
+    async fn serve_chunked_http(listener: &tokio::net::TcpListener, chunks: &[&[u8]]) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (socket, _) = listener.accept().await.expect("accept test stream");
+        let mut socket = BufReader::new(socket);
+        let mut request = String::new();
+        while !request.ends_with("\r\n\r\n") {
+            let read = socket.read_line(&mut request).await.expect("read request");
+            assert!(read > 0, "unexpected EOF reading request headers");
+        }
+        let stream = socket.get_mut();
+        let headers = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(headers).await;
+        for chunk in chunks {
+            let header = format!("{:X}\r\n", chunk.len());
+            let _ = stream.write_all(header.as_bytes()).await;
+            let _ = stream.write_all(chunk).await;
+            let _ = stream.write_all(b"\r\n").await;
+        }
+        let _ = stream.write_all(b"0\r\n\r\n").await;
+    }
+
+    #[tokio::test]
+    async fn consume_stream_rejects_oversized_handles_midline_eof_and_reconnects() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let adapter = local_stream_adapter(format!("http://{addr}"));
+        let (tx, mut rx) = mpsc::channel(4);
+        adapter.set_inbound_sender(tx).await;
+        adapter.inner.base.mark_running();
+
+        // 1. Oversized unterminated DoS line returns a clean stream error.
+        let block = vec![b'x'; 64 * 1024];
+        let mut dos_chunks: Vec<&[u8]> = vec![block.as_slice(); 16];
+        dos_chunks.push(b"y");
+        let (_, oversized_res) = tokio::join!(
+            serve_chunked_http(&listener, &dos_chunks),
+            NtfyAdapter::consume_stream(adapter.inner.clone())
+        );
+        let err = oversized_res.expect_err("oversized stream must fail");
+        assert!(err.to_string().contains("exceeded maximum size"), "{err}");
+
+        // 2. Dropped connection / EOF mid-line without trailing newline dispatches nothing.
+        let half = br#"{"event":"message","id":"half","message":"trunc"#;
+        let half_chunks = [half.as_slice()];
+        let (_, eof_res) = tokio::join!(
+            serve_chunked_http(&listener, &half_chunks),
+            NtfyAdapter::consume_stream(adapter.inner.clone())
+        );
+        eof_res.expect("mid-line EOF returns cleanly");
+        assert!(rx.try_recv().is_err(), "partial line must not dispatch");
+
+        // 3. Reconnect starts with a clean buffer and decodes fragmented UTF-8 + CRLF.
+        let valid = "{\"event\":\"message\",\"id\":\"after-reset\",\"message\":\"café🦀\"}\r\n";
+        let valid_chunks: Vec<&[u8]> = valid.as_bytes().chunks(8).collect();
+        let (_, reconnect_res) = tokio::join!(
+            serve_chunked_http(&listener, &valid_chunks),
+            NtfyAdapter::consume_stream(adapter.inner.clone())
+        );
+        reconnect_res.expect("reconnected stream succeeds");
+        let msg = rx.try_recv().expect("reconnected event delivered");
+        assert_eq!(msg.text, "café🦀");
+        assert_eq!(msg.message_id.as_deref(), Some("after-reset"));
     }
 
     include!("ntfy_stream_tests.rs");

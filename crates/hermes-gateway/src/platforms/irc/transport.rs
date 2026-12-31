@@ -203,6 +203,7 @@ pub(super) struct IrcPump<S> {
     pacer: Pacer,
     liveness: Liveness,
     buffer: Vec<u8>,
+    searched: usize,
 }
 
 impl<S: Read + Write> IrcPump<S> {
@@ -223,6 +224,7 @@ impl<S: Read + Write> IrcPump<S> {
             pacer: Pacer::new(timing.line_interval, now),
             liveness: Liveness::new(timing, now),
             buffer: Vec::new(),
+            searched: 0,
         }
     }
 
@@ -318,14 +320,30 @@ impl<S: Read + Write> IrcPump<S> {
     }
 
     fn forward_buffered_lines(&mut self) -> Link {
-        while let Some(pos) = self.buffer.iter().position(|&b| b == b'\n') {
-            let msg = parse_irc_message(&String::from_utf8_lossy(&self.buffer[..pos]));
-            self.buffer.drain(..=pos);
+        let mut start = 0;
+        let mut outcome = Link::Open;
+        while let Some(rel) = self.buffer[self.searched..]
+            .iter()
+            .position(|&b| b == b'\n')
+        {
+            let end = self.searched + rel;
+            let msg = parse_irc_message(&String::from_utf8_lossy(&self.buffer[start..end]));
+            start = end + 1;
+            self.searched = start;
             if self.forward(msg) == Link::Closed {
-                return Link::Closed;
+                outcome = Link::Closed;
+                break;
             }
         }
-        Link::Open
+        if start > 0 {
+            self.buffer.drain(..start);
+        }
+        self.searched = if outcome == Link::Open {
+            self.buffer.len()
+        } else {
+            0
+        };
+        outcome
     }
 
     fn forward(&mut self, msg: IrcMessage) -> Link {
@@ -345,5 +363,201 @@ impl<S: Read + Write> IrcPump<S> {
             tracing::warn!("IRC inbound line queue full; disconnecting");
         }
         Link::Closed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::io::{self, Read, Write};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    use tokio::sync::mpsc;
+
+    use super::{IrcMessage, IrcPump, Link, LinkTiming, MAX_LINE_BUFFER_BYTES};
+
+    struct ScriptedWire {
+        reads: VecDeque<Vec<u8>>,
+        written: Vec<u8>,
+    }
+
+    impl Read for ScriptedWire {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let Some(next) = self.reads.pop_front() else {
+                return Ok(0);
+            };
+            let len = next.len().min(buf.len());
+            buf[..len].copy_from_slice(&next[..len]);
+            Ok(len)
+        }
+    }
+
+    impl Write for ScriptedWire {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FragmentedWire {
+        data: Vec<u8>,
+        offset: usize,
+        chunk_size: usize,
+        written: Vec<u8>,
+    }
+
+    impl Read for FragmentedWire {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let remaining = self.data.len() - self.offset;
+            let len = remaining.min(self.chunk_size).min(buf.len());
+            buf[..len].copy_from_slice(&self.data[self.offset..self.offset + len]);
+            self.offset += len;
+            Ok(len)
+        }
+    }
+
+    impl Write for FragmentedWire {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    type PumpHarness<S> = (
+        IrcPump<S>,
+        mpsc::Sender<super::OutboundLine>,
+        mpsc::Receiver<IrcMessage>,
+    );
+
+    fn build_pump<S: Read + Write>(stream: S, inbound_cap: usize) -> PumpHarness<S> {
+        let (out_tx, out_rx) = mpsc::channel(4);
+        let (in_tx, in_rx) = mpsc::channel(inbound_cap);
+        let pump = IrcPump::new(
+            stream,
+            out_rx,
+            in_tx,
+            Arc::new(AtomicBool::new(false)),
+            LinkTiming::default(),
+        );
+        (pump, out_tx, in_rx)
+    }
+
+    #[test]
+    fn cursor_tracks_partial_multiline_drain_and_early_close() {
+        let wire = ScriptedWire {
+            reads: VecDeque::from([
+                b"PRIVMSG #a :par".to_vec(),
+                b"t1\r\nPING :ok\r\nNOTICE :two\ntail".to_vec(),
+                b"_end\n".to_vec(),
+            ]),
+            written: Vec::new(),
+        };
+        let (mut pump, _out, mut inbound) = build_pump(wire, 4);
+
+        assert!(pump.read_available() == Link::Open);
+        assert_eq!(pump.searched, 15, "partial chunk advances cursor to len");
+        assert_eq!(pump.buffer, b"PRIVMSG #a :par");
+
+        assert!(pump.read_available() == Link::Open);
+        assert_eq!(pump.buffer, b"tail", "complete lines drained in one pass");
+        assert_eq!(pump.searched, 4, "tail bytes marked already scanned");
+        assert_eq!(pump.stream.written, b"PONG :ok\r\n");
+        let first = inbound.try_recv().expect("first line");
+        assert_eq!(first.params, ["#a", "part1"]);
+        assert_eq!(inbound.try_recv().expect("second line").params, ["two"]);
+
+        assert!(pump.read_available() == Link::Open);
+        assert!(pump.buffer.is_empty());
+        assert_eq!(pump.searched, 0, "cursor resets after full drain");
+        assert_eq!(inbound.try_recv().expect("tail line").command, "TAIL_END");
+        assert!(pump.read_available() == Link::Closed, "EOF closes pump");
+
+        // Early close mid-chunk leaves unconsumed lines with cursor reset to 0.
+        let overflow_wire = ScriptedWire {
+            reads: VecDeque::from([b"ONE\nTWO\nTHREE\n".to_vec()]),
+            written: Vec::new(),
+        };
+        let (mut pump, _out, mut inbound) = build_pump(overflow_wire, 1);
+        assert!(pump.read_available() == Link::Closed);
+        assert_eq!(inbound.try_recv().expect("first delivered").command, "ONE");
+        assert_eq!(pump.buffer, b"THREE\n");
+        assert_eq!(pump.searched, 0, "unscanned remainder resets cursor to 0");
+    }
+
+    #[test]
+    fn fragmented_chunks_preserve_utf8_crlf_ping_and_large_payloads() {
+        for total_bytes in [16 * 1024, MAX_LINE_BUFFER_BYTES] {
+            let prefix = "PRIVMSG #c :café🦀";
+            let suffix = "\r\n";
+            let pad_len = total_bytes - prefix.len() - suffix.len();
+            let mut raw = format!("{prefix}{}{suffix}", "a".repeat(pad_len)).into_bytes();
+            assert_eq!(raw.len(), total_bytes);
+            raw.extend_from_slice(b"PING :keep\r\n");
+            let expected_body = format!("café🦀{}", "a".repeat(pad_len));
+
+            for chunk_size in [1, 8] {
+                let mut wire = FragmentedWire {
+                    data: raw.clone(),
+                    offset: 0,
+                    chunk_size,
+                    written: Vec::new(),
+                };
+                let (pump, _out, mut inbound) = build_pump(&mut wire, 4);
+                pump.run();
+                let msg = inbound.try_recv().expect("fragmented IRC message");
+                assert_eq!(msg.command, "PRIVMSG");
+                assert_eq!(msg.params, ["#c", expected_body.as_str()]);
+                assert!(inbound.try_recv().is_err(), "only one inbound message");
+                assert_eq!(wire.written, b"PONG :keep\r\n");
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_fragmented_input_and_midline_eof_reset_cleanly() {
+        // 1-byte chunks exceeding MAX_LINE_BUFFER_BYTES without a newline close cleanly.
+        let dos_wire = FragmentedWire {
+            data: vec![b'x'; MAX_LINE_BUFFER_BYTES + 1],
+            offset: 0,
+            chunk_size: 1,
+            written: Vec::new(),
+        };
+        let (pump, _out, mut inbound) = build_pump(dos_wire, 2);
+        pump.run();
+        assert!(inbound.try_recv().is_err(), "oversized must not deliver");
+
+        // EOF mid-line without trailing newline drops incomplete fragment.
+        let eof_wire = FragmentedWire {
+            data: b"PRIVMSG #c :incomplete".to_vec(),
+            offset: 0,
+            chunk_size: 1,
+            written: Vec::new(),
+        };
+        let (pump, _out, mut inbound) = build_pump(eof_wire, 2);
+        pump.run();
+        assert!(inbound.try_recv().is_err(), "EOF drops partial line");
+
+        // Reconnect constructs a fresh pump with cursor at 0.
+        let reconnect_wire = FragmentedWire {
+            data: b"NOTICE :reconnected\r\n".to_vec(),
+            offset: 0,
+            chunk_size: 1,
+            written: Vec::new(),
+        };
+        let (pump, _out, mut inbound) = build_pump(reconnect_wire, 2);
+        assert_eq!(pump.searched, 0);
+        pump.run();
+        let msg = inbound.try_recv().expect("reconnected line delivered");
+        assert_eq!(msg.command, "NOTICE");
+        assert_eq!(msg.params, ["reconnected"]);
     }
 }
