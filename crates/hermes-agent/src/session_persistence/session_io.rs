@@ -492,10 +492,38 @@ impl SessionPersistence {
             return Ok(false);
         }
         self.with_existing_conn("Failed to open sessions db", |conn| {
-            match conn.execute(
-                "UPDATE sessions SET model = ?1, updated_at = ?2 WHERE id = ?3",
-                rusqlite::params![model, hermes_core::time::now_rfc3339(), session_id],
+            let update = match conn.prepare(
+                "UPDATE sessions SET
+                    model_config = CASE
+                        WHEN model_config IS NULL AND platform = 'desktop'
+                            AND system_prompt IS NOT NULL AND model IS NOT ?1
+                        THEN json_object('_legacy_prompt_model', model)
+                        ELSE model_config
+                    END,
+                    model = ?1, updated_at = ?2
+                 WHERE id = ?3",
             ) {
+                Err(_)
+                    if matches!(
+                        Self::has_columns(
+                            conn,
+                            "sessions",
+                            &["platform", "system_prompt", "model_config"],
+                        ),
+                        Ok(false)
+                    ) =>
+                {
+                    conn.prepare("UPDATE sessions SET model = ?1, updated_at = ?2 WHERE id = ?3")
+                }
+                prepared => prepared,
+            };
+            match update.and_then(|mut stmt| {
+                stmt.execute(rusqlite::params![
+                    model,
+                    hermes_core::time::now_rfc3339(),
+                    session_id
+                ])
+            }) {
                 Ok(changed) => Ok(changed > 0),
                 Err(rusqlite::Error::SqliteFailure(_, Some(message)))
                     if message.contains("no such table") =>
