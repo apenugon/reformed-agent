@@ -688,6 +688,95 @@ function flushBuffer(buffer: string, styles: AnsiCode[], stylePool: StylePool, o
  * the caller can record it in screen.softWrap without re-walking the
  * line via stringWidth(). Caller computes the debug cell-count as end-x.
  */
+function isSimplePrintableAscii(line: string): boolean {
+  for (let i = 0; i < line.length; i++) {
+    const code = line.charCodeAt(i)
+
+    if (code < 0x20 || code >= 0x7f) {
+      return false
+    }
+  }
+
+  return true
+}
+
+function expandRowDamage(screen: Screen, startX: number, endX: number, y: number): void {
+  const d = screen.damage
+
+  if (!d) {
+    screen.damage = { x: startX, y, width: endX - startX, height: 1 }
+
+    return
+  }
+
+  const right = d.x + d.width
+  const bottom = d.y + d.height
+
+  if (startX < d.x) {
+    d.width += d.x - startX
+    d.x = startX
+  }
+
+  if (endX > right) {
+    d.width = endX - d.x
+  }
+
+  if (y < d.y) {
+    d.height += d.y - y
+    d.y = y
+  } else if (y >= bottom) {
+    d.height = y - d.y + 1
+  }
+}
+
+function writeAsciiLineToScreen(screen: Screen, line: string, x: number, y: number, stylePool: StylePool): number {
+  const endOffset = x + line.length
+
+  if (y < 0 || y >= screen.height) {
+    return endOffset
+  }
+
+  const w = screen.width
+  const cells = screen.cells
+  const written = screen.written
+  const charPool = screen.charPool
+  const emptyStyleId = stylePool.none
+  const packedStyle = emptyStyleId << 17
+  const rowBase = y * w
+  let offsetX = x
+
+  for (let i = 0; i < line.length && offsetX < w; i++) {
+    if (offsetX >= 0) {
+      const idx = rowBase + offsetX
+      const ci = idx << 1
+
+      if ((cells[ci + 1]! & 3) === CellWidth.Narrow) {
+        cells[ci] = charPool.intern(line[i]!)
+        cells[ci + 1] = packedStyle
+        written[idx] = 1
+      } else {
+        setCellAt(screen, offsetX, y, {
+          char: line[i]!,
+          styleId: emptyStyleId,
+          width: CellWidth.Narrow,
+          hyperlink: undefined
+        })
+      }
+    }
+
+    offsetX++
+  }
+
+  const startX = Math.max(0, x)
+  const endX = Math.min(offsetX, w)
+
+  if (startX < endX) {
+    expandRowDamage(screen, startX, endX, y)
+  }
+
+  return endOffset
+}
+
 function writeLineToScreen(
   screen: Screen,
   line: string,
@@ -697,6 +786,10 @@ function writeLineToScreen(
   stylePool: StylePool,
   charCache: Map<string, ClusteredChar[]>
 ): number {
+  if (line.length > 0 && Number.isInteger(x) && Number.isInteger(y) && isSimplePrintableAscii(line)) {
+    return writeAsciiLineToScreen(screen, line, x, y, stylePool)
+  }
+
   let characters = charCache.get(line)
 
   if (!characters) {

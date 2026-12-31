@@ -80,11 +80,112 @@ function truncate(text: string, columns: number, position: 'start' | 'middle' | 
   return sliceFit(text, 0, columns - 1) + ELLIPSIS
 }
 
+function isPlainPrintableAscii(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+
+    if ((code < 0x20 || code >= 0x7f) && code !== 0x0a) {
+      return false
+    }
+  }
+
+  return true
+}
+
+function canWrapAscii(text: string, maxWidth: number): boolean {
+  return maxWidth >= 1 && Number.isInteger(maxWidth) && isPlainPrintableAscii(text)
+}
+
+function wrapAsciiWord(rows: string[], word: string, columns: number): void {
+  const current = rows[rows.length - 1]!
+  const remaining = columns - current.length
+  let pos = 0
+
+  if (remaining > 0) {
+    const take = Math.min(remaining, word.length)
+    rows[rows.length - 1] = current + word.slice(0, take)
+    pos = take
+  }
+
+  while (pos < word.length) {
+    const end = Math.min(pos + columns, word.length)
+    rows.push(word.slice(pos, end))
+    pos = end
+  }
+}
+
+function wrapAsciiLine(line: string, columns: number, wordWrap: boolean): string[] {
+  if (line.length <= columns) {
+    return [line]
+  }
+
+  const words = line.split(' ')
+  const rows: string[] = ['']
+
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i]!
+    let rowLength = rows[rows.length - 1]!.length
+
+    if (i !== 0) {
+      if (rowLength >= columns) {
+        rows.push('')
+        rowLength = 0
+      }
+
+      rows[rows.length - 1] += ' '
+      rowLength++
+    }
+
+    if (word.length > columns) {
+      const remaining = columns - rowLength
+      const breaksThisLine = 1 + Math.floor((word.length - remaining - 1) / columns)
+      const breaksNextLine = Math.floor((word.length - 1) / columns)
+
+      if (breaksNextLine < breaksThisLine) {
+        rows.push('')
+      }
+
+      wrapAsciiWord(rows, word, columns)
+
+      continue
+    }
+
+    if (rowLength + word.length > columns && rowLength > 0 && word.length > 0) {
+      if (!wordWrap && rowLength < columns) {
+        wrapAsciiWord(rows, word, columns)
+
+        continue
+      }
+
+      rows.push('')
+    }
+
+    rows[rows.length - 1] += word
+  }
+
+  return rows
+}
+
+function wrapAsciiText(text: string, maxWidth: number, wordWrap: boolean): string {
+  if (!text.includes('\n')) {
+    return text.length <= maxWidth ? text : wrapAsciiLine(text, maxWidth, wordWrap).join('\n')
+  }
+
+  return text
+    .split('\n')
+    .map(line => wrapAsciiLine(line, maxWidth, wordWrap).join('\n'))
+    .join('\n')
+}
+
 function trimSoftWrapBoundaries(text: string, maxWidth: number): string {
+  const ascii = canWrapAscii(text, maxWidth)
+
   return text
     .split('\n')
     .map(line => {
-      const pieces = wrapAnsi(line, maxWidth, { trim: false, hard: true }).split('\n')
+      const pieces = ascii
+        ? wrapAsciiLine(line, maxWidth, true)
+        : wrapAnsi(line, maxWidth, { trim: false, hard: true }).split('\n')
 
       if (pieces.length === 1) {
         return pieces[0]!
@@ -108,10 +209,18 @@ function trimSoftWrapBoundaries(text: string, maxWidth: number): string {
 
 function computeWrap(text: string, maxWidth: number, wrapType: Styles['textWrap']): string {
   if (wrapType === 'wrap') {
+    if (canWrapAscii(text, maxWidth)) {
+      return wrapAsciiText(text, maxWidth, true)
+    }
+
     return wrapAnsi(text, maxWidth, { trim: false, hard: true })
   }
 
   if (wrapType === 'wrap-char') {
+    if (canWrapAscii(text, maxWidth)) {
+      return wrapAsciiText(text, maxWidth, false)
+    }
+
     return wrapAnsi(text, maxWidth, { trim: false, hard: true, wordWrap: false })
   }
 

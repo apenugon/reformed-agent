@@ -45,6 +45,9 @@ export type DOMElement = {
 
   // When true, this node needs re-rendering
   dirty: boolean
+  // Count of position:absolute nodes in this subtree (excluding self), so
+  // blitEscapingAbsoluteDescendants skips clean subtrees in O(1).
+  absoluteDescendants: number
   // Set by the reconciler's hideInstance/unhideInstance; survives style updates.
   isHidden?: boolean
   // Event handlers set by the reconciler for the capture/bubble dispatcher.
@@ -117,7 +120,8 @@ export const createNode = (nodeName: ElementNames): DOMElement => {
     childNodes: [],
     parentNode: undefined,
     yogaNode: needsYogaNode ? createLayoutNode() : undefined,
-    dirty: false
+    dirty: false,
+    absoluteDescendants: 0
   }
 
   if (nodeName === 'ink-text') {
@@ -129,6 +133,29 @@ export const createNode = (nodeName: ElementNames): DOMElement => {
   return node
 }
 
+function adjustAbsoluteAncestors(parent: DOMElement | undefined, delta: number): void {
+  if (delta === 0) {
+    return
+  }
+
+  let cur = parent
+
+  while (cur) {
+    cur.absoluteDescendants += delta
+    cur = cur.parentNode
+  }
+}
+
+function subtreeAbsoluteCount(node: DOMNode): number {
+  if (node.nodeName === '#text') {
+    return 0
+  }
+
+  const elem = node as DOMElement
+
+  return elem.absoluteDescendants + (elem.style.position === 'absolute' ? 1 : 0)
+}
+
 export const appendChildNode = (node: DOMElement, childNode: DOMElement): void => {
   if (childNode.parentNode) {
     removeChildNode(childNode.parentNode, childNode)
@@ -136,6 +163,7 @@ export const appendChildNode = (node: DOMElement, childNode: DOMElement): void =
 
   childNode.parentNode = node
   node.childNodes.push(childNode)
+  adjustAbsoluteAncestors(node, subtreeAbsoluteCount(childNode))
 
   if (childNode.yogaNode) {
     node.yogaNode?.insertChild(childNode.yogaNode, node.yogaNode.getChildCount())
@@ -150,6 +178,7 @@ export const insertBeforeNode = (node: DOMElement, newChildNode: DOMNode, before
   }
 
   newChildNode.parentNode = node
+  adjustAbsoluteAncestors(node, subtreeAbsoluteCount(newChildNode))
 
   const index = node.childNodes.indexOf(beforeChildNode)
 
@@ -196,13 +225,14 @@ export const removeChildNode = (node: DOMElement, removeNode: DOMNode): void => 
   // Collect cached rects from the removed subtree so they can be cleared
   collectRemovedRects(node, removeNode)
 
-  removeNode.parentNode = undefined
-
   const index = node.childNodes.indexOf(removeNode)
 
   if (index >= 0) {
+    adjustAbsoluteAncestors(node, -subtreeAbsoluteCount(removeNode))
     node.childNodes.splice(index, 1)
   }
+
+  removeNode.parentNode = undefined
 
   markDirty(node)
 }
@@ -252,6 +282,15 @@ export const setStyle = (node: DOMNode, style: Styles): void => {
   // React creates new style objects on every render even when unchanged.
   if (shallowEqual(node.style, style)) {
     return
+  }
+
+  if (node.nodeName !== '#text') {
+    const wasAbs = node.style?.position === 'absolute'
+    const isAbs = style?.position === 'absolute'
+
+    if (wasAbs !== isAbs) {
+      adjustAbsoluteAncestors(node.parentNode, isAbs ? 1 : -1)
+    }
   }
 
   node.style = style

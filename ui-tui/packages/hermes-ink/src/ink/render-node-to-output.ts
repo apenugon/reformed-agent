@@ -490,7 +490,9 @@ function renderNodeToOutput(
       // cells, the blit above only restored this node's own rect — the
       // absolute descendants' cells are lost. Re-blit them from prevScreen
       // so the overlays survive.
-      blitEscapingAbsoluteDescendants(node, output, prevScreen, fx, fy, fw, fh)
+      if (node.absoluteDescendants > 0) {
+        blitEscapingAbsoluteDescendants(node, output, prevScreen, fx, fy, fw, fh)
+      }
 
       return
     }
@@ -1457,8 +1459,10 @@ function blitEscapingAbsoluteDescendants(
       }
     }
 
-    // Recurse — absolute descendants can be nested arbitrarily deep
-    blitEscapingAbsoluteDescendants(elem, output, prevScreen, px, py, pw, ph)
+    // Recurse only into subtrees that contain absolute descendants
+    if (elem.absoluteDescendants > 0) {
+      blitEscapingAbsoluteDescendants(elem, output, prevScreen, px, py, pw, ph)
+    }
   }
 }
 
