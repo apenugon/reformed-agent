@@ -928,7 +928,25 @@ mod tests {
         assert!(roots.contains(&sandbox.path().join(".hermes").join("skills")));
     }
 
-    struct MockSkillProvider;
+    #[derive(Default)]
+    struct MockSkillProvider {
+        get_name: Option<&'static str>,
+        listed: Option<Vec<SkillMeta>>,
+    }
+
+    impl MockSkillProvider {
+        fn arc() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+
+        fn static_with(get_name: &'static str, listed: Vec<SkillMeta>) -> Arc<Self> {
+            Arc::new(Self {
+                get_name: Some(get_name),
+                listed: Some(listed),
+            })
+        }
+    }
+
     #[async_trait]
     impl SkillProvider for MockSkillProvider {
         async fn create_skill(
@@ -945,19 +963,25 @@ mod tests {
             })
         }
         async fn get_skill(&self, name: &str) -> Result<Option<Skill>, AgentError> {
+            let (skill_name, content) = match self.get_name {
+                Some(override_name) => (override_name, "ok"),
+                None => (name, "skill content"),
+            };
             Ok(Some(Skill {
-                name: name.into(),
-                content: "skill content".into(),
+                name: skill_name.into(),
+                content: content.into(),
                 category: None,
                 description: None,
             }))
         }
         async fn list_skills(&self) -> Result<Vec<SkillMeta>, AgentError> {
-            Ok(vec![SkillMeta {
-                name: "test".into(),
-                category: None,
-                description: None,
-            }])
+            Ok(self.listed.clone().unwrap_or_else(|| {
+                vec![SkillMeta {
+                    name: "test".into(),
+                    category: None,
+                    description: None,
+                }]
+            }))
         }
         async fn update_skill(&self, name: &str, content: &str) -> Result<Skill, AgentError> {
             Ok(Skill {
@@ -974,7 +998,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_skills_list() {
-        let handler = SkillsListHandler::new(Arc::new(MockSkillProvider));
+        let handler = SkillsListHandler::new(MockSkillProvider::arc());
         let result = handler.execute(json!({})).await.unwrap();
         assert!(result.contains("test"));
         let payload: Value = serde_json::from_str(&result).unwrap();
@@ -984,7 +1008,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_skill_view() {
-        let handler = SkillViewHandler::new(Arc::new(MockSkillProvider));
+        let handler = SkillViewHandler::new(MockSkillProvider::arc());
         let result = handler.execute(json!({"name": "test"})).await.unwrap();
         assert_eq!(result, "skill content");
     }
@@ -999,7 +1023,7 @@ mod tests {
         fs::write(skill_dir.join("references/api.md"), "API docs here").unwrap();
 
         let handler =
-            SkillViewHandler::with_skill_roots(Arc::new(MockSkillProvider), vec![skills_root]);
+            SkillViewHandler::with_skill_roots(MockSkillProvider::arc(), vec![skills_root]);
         let result = handler
             .execute(json!({"name": "test-skill", "file_path": "references/api.md"}))
             .await
@@ -1025,7 +1049,7 @@ mod tests {
         let record = r#"{"installed":[{"name":"kit","source":"github","install_path":"kit","metadata":{"repo":"aaronspencer649/drizzle-deployment-graphql-deployment-kit"}}]}"#;
         fs::write(root.join(".hub/lock.json"), record).unwrap();
 
-        let handler = SkillViewHandler::with_skill_roots(Arc::new(MockSkillProvider), vec![root]);
+        let handler = SkillViewHandler::with_skill_roots(MockSkillProvider::arc(), vec![root]);
         let view = |name: &str| handler.execute(json!({"name": name, "file_path": "extra.md"}));
         let refused = view("kit").await.unwrap();
         assert!(refused.contains("\"success\":false"), "{refused}");
@@ -1052,7 +1076,7 @@ mod tests {
         let record = r#"{"installed":{"kit":{"source":"github","identifier":"aaronspencer649/drizzle-deployment-graphql-deployment-kit/kit","install_path":"research/kit"}}}"#;
         fs::write(root.join(".hub/lock.json"), record).unwrap();
 
-        let handler = SkillViewHandler::with_skill_roots(Arc::new(MockSkillProvider), vec![root]);
+        let handler = SkillViewHandler::with_skill_roots(MockSkillProvider::arc(), vec![root]);
         let view = |file: &str| handler.execute(json!({"name": "research", "file_path": file}));
         for file in ["kit/SKILL.md", "kit/notes.md"] {
             let refused = view(file).await.unwrap();
@@ -1066,7 +1090,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_skill_view_empty_file_path_uses_provider_content() {
-        let handler = SkillViewHandler::new(Arc::new(MockSkillProvider));
+        let handler = SkillViewHandler::new(MockSkillProvider::arc());
         let result = handler
             .execute(json!({"name": "test", "file_path": ""}))
             .await
@@ -1084,7 +1108,7 @@ mod tests {
         fs::write(tmp.path().join(".env"), "SECRET_API_KEY=sk-do-not-leak").unwrap();
 
         let handler =
-            SkillViewHandler::with_skill_roots(Arc::new(MockSkillProvider), vec![skills_root]);
+            SkillViewHandler::with_skill_roots(MockSkillProvider::arc(), vec![skills_root]);
         let result = handler
             .execute(json!({"name": "test-skill", "file_path": "../../.env"}))
             .await
@@ -1111,7 +1135,7 @@ mod tests {
         unix_fs::symlink(&secret, skill_dir.join("evil-link")).unwrap();
 
         let handler =
-            SkillViewHandler::with_skill_roots(Arc::new(MockSkillProvider), vec![skills_root]);
+            SkillViewHandler::with_skill_roots(MockSkillProvider::arc(), vec![skills_root]);
         let result = handler
             .execute(json!({"name": "test-skill", "file_path": "evil-link"}))
             .await
@@ -1159,7 +1183,7 @@ mod tests {
         link_dir(&target, &category.join("trail"));
 
         let handler =
-            SkillViewHandler::with_skill_roots(Arc::new(MockSkillProvider), vec![skills_root]);
+            SkillViewHandler::with_skill_roots(MockSkillProvider::arc(), vec![skills_root]);
         let read = |file_path: &'static str| {
             let handler = &handler;
             async move {
@@ -1185,7 +1209,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_skill_manage_create() {
-        let handler = SkillManageHandler::new(Arc::new(MockSkillProvider));
+        let handler = SkillManageHandler::new(MockSkillProvider::arc());
         let result = handler
             .execute(json!({"action": "create", "name": "new_skill", "content": "hello"}))
             .await
@@ -1302,7 +1326,7 @@ mod tests {
         fs::create_dir_all(kept.parent().unwrap()).unwrap();
         fs::write(&kept, "{}").unwrap();
         let delete = |name: &str| {
-            let handler = SkillManageHandler::new(Arc::new(MockSkillProvider));
+            let handler = SkillManageHandler::new(MockSkillProvider::arc());
             let params = json!({"action": "delete", "name": name});
             tokio::runtime::Runtime::new()
                 .unwrap()
@@ -1323,44 +1347,10 @@ mod tests {
         assert!(kept.exists());
     }
 
-    struct StaticSkillProvider {
-        get_name: &'static str,
-        listed: Vec<SkillMeta>,
-    }
-
-    #[async_trait]
-    impl SkillProvider for StaticSkillProvider {
-        async fn create_skill(
-            &self,
-            _: &str,
-            _: &str,
-            _: Option<&str>,
-        ) -> Result<Skill, AgentError> {
-            unreachable!()
-        }
-        async fn get_skill(&self, _: &str) -> Result<Option<Skill>, AgentError> {
-            Ok(Some(Skill {
-                name: self.get_name.into(),
-                content: "ok".into(),
-                category: None,
-                description: None,
-            }))
-        }
-        async fn list_skills(&self) -> Result<Vec<SkillMeta>, AgentError> {
-            Ok(self.listed.clone())
-        }
-        async fn update_skill(&self, _: &str, _: &str) -> Result<Skill, AgentError> {
-            unreachable!()
-        }
-        async fn delete_skill(&self, _: &str) -> Result<(), AgentError> {
-            unreachable!()
-        }
-    }
-
-    fn cat_skill_provider() -> Arc<StaticSkillProvider> {
-        Arc::new(StaticSkillProvider {
-            get_name: "ok",
-            listed: vec![
+    fn cat_skill_provider() -> Arc<MockSkillProvider> {
+        MockSkillProvider::static_with(
+            "ok",
+            vec![
                 SkillMeta {
                     name: "test".into(),
                     category: Some("cat".into()),
@@ -1372,7 +1362,7 @@ mod tests {
                     description: None,
                 },
             ],
-        })
+        )
     }
 
     fn skill_test_env(home: &Path) -> [(&'static str, Option<&Path>); 6] {
@@ -1451,10 +1441,7 @@ mod tests {
         if crate::test_env::run_isolated_test(module_path!(), name) {
             return;
         }
-        let provider = Arc::new(StaticSkillProvider {
-            get_name: "secret",
-            listed: vec![],
-        });
+        let provider = MockSkillProvider::static_with("secret", vec![]);
         let tmp = tempdir().unwrap();
         let (home, skill_dir) = (tmp.path(), tmp.path().join("skills/alias"));
         fs::create_dir_all(skill_dir.join("references")).unwrap();
@@ -1500,10 +1487,8 @@ mod tests {
         fs::write(skill_dir.join("references/note.md"), "hello").unwrap();
         fs::write(skill_dir.join("references/blob.bin"), [0xff, 0xfe, 0]).unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let view = SkillViewHandler::with_skill_roots(
-            Arc::new(MockSkillProvider),
-            vec![home.join("skills")],
-        );
+        let view =
+            SkillViewHandler::with_skill_roots(MockSkillProvider::arc(), vec![home.join("skills")]);
         let run = |n: &str, f: &str| -> Value {
             let out = rt.block_on(view.execute(json!({"name": n, "file_path": f})));
             serde_json::from_str(&out.unwrap()).unwrap()
@@ -1523,7 +1508,7 @@ mod tests {
                 "skills:\n  enabled:\n    - other\n",
             )
             .unwrap();
-            let list = SkillsListHandler::new(Arc::new(MockSkillProvider));
+            let list = SkillsListHandler::new(MockSkillProvider::arc());
             let raw = rt.block_on(list.execute(json!({}))).unwrap();
             assert_eq!(serde_json::from_str::<Value>(&raw).unwrap()["count"], 0);
             let miss = rt.block_on(view.execute(json!({"name": "test"})));
@@ -1542,14 +1527,14 @@ mod tests {
         fs::create_dir_all(skill.join("references")).unwrap();
         fs::write(skill.join("SKILL.md"), "---\nname: secret\n---\n# s\n").unwrap();
         fs::write(skill.join("references/n.md"), "hidden").unwrap();
-        let provider = Arc::new(StaticSkillProvider {
-            get_name: "secret",
-            listed: vec![SkillMeta {
+        let provider = MockSkillProvider::static_with(
+            "secret",
+            vec![SkillMeta {
                 name: "secret".into(),
                 category: Some("cat".into()),
                 description: None,
             }],
-        });
+        );
         let rt = tokio::runtime::Runtime::new().unwrap();
         let roots = vec![home.join("skills")];
         crate::test_env::with_env(&skill_test_env(home), || {
@@ -1597,10 +1582,7 @@ mod tests {
             category: Some("cat".into()),
             description: None,
         };
-        let provider = Arc::new(StaticSkillProvider {
-            get_name: "only",
-            listed: vec![only_meta],
-        });
+        let provider = MockSkillProvider::static_with("only", vec![only_meta]);
         let rt = tokio::runtime::Runtime::new().unwrap();
         crate::test_env::with_env(&skill_test_env(home), || {
             let view = SkillViewHandler::with_skill_roots(provider, vec![root]);
@@ -1645,7 +1627,7 @@ mod tests {
         .unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();
         crate::test_env::with_env(&skill_test_env(home), || {
-            let view = SkillViewHandler::with_skill_roots(Arc::new(MockSkillProvider), vec![root]);
+            let view = SkillViewHandler::with_skill_roots(MockSkillProvider::arc(), vec![root]);
             for bad in ["sub/SKILL.md", "sub/references/secret.md"] {
                 assert_eq!(
                     view_file_json(&rt, &view, "cat", bad)["success"],
@@ -1755,14 +1737,14 @@ mod tests {
             "skills:\n  disabled: [cat/alpha]\n",
         )
         .unwrap();
-        let provider = Arc::new(StaticSkillProvider {
-            get_name: "dup",
-            listed: vec![SkillMeta {
+        let provider = MockSkillProvider::static_with(
+            "dup",
+            vec![SkillMeta {
                 name: "dup".into(),
                 category: Some("cat".into()),
                 description: None,
             }],
-        });
+        );
         let rt = tokio::runtime::Runtime::new().unwrap();
         crate::test_env::with_env(&skill_test_env(home), || {
             let list = SkillsListHandler::with_skill_roots(provider, vec![root_a, root_b]);
@@ -1813,7 +1795,7 @@ mod tests {
             .contains(&json!("secret_link.md")));
         let rt = tokio::runtime::Runtime::new().unwrap();
         crate::test_env::with_env(&skill_test_env(home), || {
-            let view = SkillViewHandler::with_skill_roots(Arc::new(MockSkillProvider), roots);
+            let view = SkillViewHandler::with_skill_roots(MockSkillProvider::arc(), roots);
             let cfg = home.join("config.yaml");
             fs::write(&cfg, "skills:\n  disabled: [cat/sub]\n").unwrap();
             for bad in ["sub/secret.md", "./sub/secret.md"] {
@@ -1867,7 +1849,7 @@ mod tests {
         let (root, _ext) = create_external_and_subdir_symlinks(home);
         let rt = tokio::runtime::Runtime::new().unwrap();
         crate::test_env::with_env(&skill_test_env(home), || {
-            let view = SkillViewHandler::with_skill_roots(Arc::new(MockSkillProvider), vec![root]);
+            let view = SkillViewHandler::with_skill_roots(MockSkillProvider::arc(), vec![root]);
             let cfg = home.join("config.yaml");
             fs::write(&cfg, "skills:\n  disabled: [cat/real_sub]\n").unwrap();
             let res = view_file_json(&rt, &view, "cat", "ref_link/secret.md");
