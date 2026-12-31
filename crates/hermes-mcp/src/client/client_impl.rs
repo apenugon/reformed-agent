@@ -30,6 +30,9 @@ impl McpClient {
             supports_resources: false,
             supports_prompts: false,
             connect_timeout: Duration::from_secs(MCP_CONNECT_TIMEOUT_SECS),
+            connection_generation: 0,
+            #[cfg(test)]
+            call_timeout_override: None,
         }
     }
 
@@ -128,6 +131,7 @@ impl McpClient {
         self.connected_at = Some(Instant::now());
         self.restart_stdio = false;
         self.ping_unsupported = false;
+        self.connection_generation = self.connection_generation.wrapping_add(1);
 
         Ok(())
     }
@@ -143,6 +147,7 @@ impl McpClient {
         self.resources.clear();
         self.supports_resources = false;
         self.supports_prompts = false;
+        self.connection_generation = self.connection_generation.wrapping_add(1);
         if let Some(mut transport) = self.transport.take() {
             transport.close().await?;
         }
@@ -186,8 +191,9 @@ impl McpClient {
         &mut self,
         modern_timeout: Duration,
     ) -> Result<Vec<ToolSchema>, McpError> {
-        let definitions: Vec<McpToolDefinition> =
-            self.list_pages("tools/list", "tools", modern_timeout).await?;
+        let definitions: Vec<McpToolDefinition> = self
+            .list_pages("tools/list", "tools", modern_timeout)
+            .await?;
         let tools: Vec<ToolSchema> = definitions
             .into_iter()
             .map(|t| ToolSchema {
@@ -199,7 +205,8 @@ impl McpClient {
 
         self.server_has_tools = !tools.is_empty();
         self.tools = tools;
-        self.tools.retain(|tool| self.config.allows_tool(&tool.name));
+        self.tools
+            .retain(|tool| self.config.allows_tool(&tool.name));
         Ok(self.tools.clone())
     }
 
@@ -233,7 +240,7 @@ impl McpClient {
             "arguments": arguments,
         });
 
-        let timeout = mcp_call_timeout_duration();
+        let timeout = self.effective_call_timeout();
         let started = Instant::now();
         let result = if self.uses_modern_protocol() {
             self.send_modern_request("tools/call", params, timeout)
@@ -256,13 +263,25 @@ impl McpClient {
             }
         };
 
+        Self::format_tool_call_result(result).map_err(|err| (err, true))
+    }
+
+    fn effective_call_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(timeout) = self.call_timeout_override {
+            return timeout;
+        }
+        mcp_call_timeout_duration()
+    }
+
+    fn format_tool_call_result(result: Value) -> Result<Value, McpError> {
         if result
             .get("isError")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
         {
             let message = extract_mcp_error_message(&result);
-            return Err((Self::classify_protocol_error(-1, &message), true));
+            return Err(Self::classify_protocol_error(-1, &message));
         }
 
         if let Some(content) = result.get("content").and_then(|c| c.as_array()) {
@@ -286,6 +305,67 @@ impl McpClient {
         }
 
         Ok(result)
+    }
+
+    fn prepare_parallel_tool_call(
+        &mut self,
+        name: &str,
+        arguments: &Value,
+    ) -> Result<Option<PreparedParallelCall>, McpError> {
+        if !self.config.supports_parallel_tool_calls || !self.connected {
+            return Ok(None);
+        }
+        let Some(snapshot) = self
+            .transport
+            .as_ref()
+            .and_then(|transport| transport.parallel_http_snapshot())
+        else {
+            return Ok(None);
+        };
+        if !self.config.allows_tool(name) {
+            return Err(McpError::Config(format!(
+                "MCP tool '{name}' is disabled by server policy"
+            )));
+        }
+        let raw_params = serde_json::json!({
+            "name": name,
+            "arguments": arguments,
+        });
+        let params = if snapshot.is_modern() {
+            Self::modern_params(raw_params)?
+        } else {
+            raw_params
+        };
+        let (id, message) = self.wire_request("tools/call", params);
+        Ok(Some(PreparedParallelCall {
+            id,
+            message,
+            snapshot,
+            timeout: self.effective_call_timeout(),
+            generation: self.connection_generation,
+        }))
+    }
+
+    fn prepare_parallel_keepalive_ping(&mut self) -> Option<PreparedKeepalivePing> {
+        if !self.config.supports_parallel_tool_calls || !self.connected || self.ping_unsupported {
+            return None;
+        }
+        let snapshot = self
+            .transport
+            .as_ref()
+            .and_then(|transport| transport.parallel_http_snapshot())?
+            .into_streamable()?;
+        let (id, message) = self.wire_request("ping", serde_json::json!({}));
+        let timeout = Duration::from_secs(MCP_KEEPALIVE_PROBE_TIMEOUT_SECS);
+        #[cfg(test)]
+        let timeout = self.call_timeout_override.unwrap_or(timeout);
+        Some(PreparedKeepalivePing {
+            id,
+            message,
+            snapshot,
+            timeout,
+            generation: self.connection_generation,
+        })
     }
 
     /// List resources available on this server.
@@ -377,6 +457,11 @@ impl McpClient {
         let config = self.config.clone();
         let sampling_config = self.sampling_config.clone();
         let sampling_callback = self.sampling_callback.clone();
+        let connect_timeout = self.connect_timeout;
+        #[cfg(test)]
+        let call_timeout_override = self.call_timeout_override;
+        let next_generation = self.connection_generation.wrapping_add(1);
+        self.connection_generation = next_generation;
         if let Some(mut transport) = self.transport.take() {
             let _ = transport.close().await;
         }
@@ -388,6 +473,11 @@ impl McpClient {
         self.supports_prompts = false;
 
         let mut replacement = McpClient::new(config);
+        replacement.connect_timeout = connect_timeout;
+        #[cfg(test)]
+        {
+            replacement.call_timeout_override = call_timeout_override;
+        }
         if let Some(config) = sampling_config {
             replacement.set_sampling_config(config);
         }
@@ -395,6 +485,7 @@ impl McpClient {
             replacement.set_sampling_callback(callback);
         }
         replacement.connect().await?;
+        replacement.connection_generation = next_generation;
         *self = replacement;
         Ok(())
     }
@@ -426,7 +517,8 @@ impl McpClient {
     /// List prompts available on this server.
     pub async fn list_prompts(&mut self) -> Result<Vec<PromptInfo>, McpError> {
         self.recover_stdio().await?;
-        self.list_pages("prompts/list", "prompts", self.connect_timeout).await
+        self.list_pages("prompts/list", "prompts", self.connect_timeout)
+            .await
     }
 
     /// Get a prompt by name with the given arguments.
@@ -951,7 +1043,11 @@ impl McpClient {
         self.send_legacy_request(method, params).await
     }
 
-    async fn send_legacy_request(&mut self, method: &str, params: Value) -> Result<Value, McpError> {
+    async fn send_legacy_request(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, McpError> {
         let id = self.send_wire_request(method, params).await?;
         self.receive_legacy_response(id).await
     }
@@ -1087,22 +1183,21 @@ impl McpClient {
             .unwrap_or_else(|_| Err(timed_out()));
         }
         let deadline = tokio::time::Instant::now() + timeout;
-        let id = match tokio::time::timeout_at(deadline, self.send_wire_request(method, params))
-            .await
-        {
-            Ok(Ok(id)) => id,
-            Ok(Err(error)) => {
-                if matches!(error, McpError::ConnectionError(_)) {
-                    self.abort_stdio();
+        let id =
+            match tokio::time::timeout_at(deadline, self.send_wire_request(method, params)).await {
+                Ok(Ok(id)) => id,
+                Ok(Err(error)) => {
+                    if matches!(error, McpError::ConnectionError(_)) {
+                        self.abort_stdio();
+                    }
+                    return Err(error);
                 }
-                return Err(error);
-            }
-            Err(_) => {
-                // A cancelled write may have emitted only part of the line.
-                self.abort_stdio();
-                return Err(timed_out());
-            }
-        };
+                Err(_) => {
+                    // A cancelled write may have emitted only part of the line.
+                    self.abort_stdio();
+                    return Err(timed_out());
+                }
+            };
         if let Ok(response) =
             tokio::time::timeout_at(deadline, self.receive_modern_response(id)).await
         {
@@ -1162,11 +1257,8 @@ impl McpClient {
         // The connect deadline also covers the write. A partial write is never
         // grounds to reuse the stream for the legacy handshake.
         let id = self.send_wire_request("server/discover", params).await?;
-        let response = tokio::time::timeout(
-            STDIO_DISCOVERY_TIMEOUT,
-            self.receive_modern_response(id),
-        )
-        .await;
+        let response =
+            tokio::time::timeout(STDIO_DISCOVERY_TIMEOUT, self.receive_modern_response(id)).await;
         let Ok(response) = response else {
             return Ok(false);
         };
@@ -1201,17 +1293,20 @@ impl McpClient {
 
     fn validate_discovery(response: Value) -> Result<Value, McpError> {
         let result = Self::parse_modern_result(response)?;
-        let versions = result["supportedVersions"].as_array().filter(|versions| {
-            versions.iter().all(Value::is_string)
-        });
+        let versions = result["supportedVersions"]
+            .as_array()
+            .filter(|versions| versions.iter().all(Value::is_string));
         if versions.is_none() || !result["capabilities"].is_object() {
             return Err(McpError::Protocol {
                 code: -32602,
-                message: "MCP discovery response omitted valid versions or capabilities".to_string(),
+                message: "MCP discovery response omitted valid versions or capabilities"
+                    .to_string(),
             });
         }
         if !versions.is_some_and(|versions| {
-            versions.iter().any(|version| version == MODERN_PROTOCOL_VERSION)
+            versions
+                .iter()
+                .any(|version| version == MODERN_PROTOCOL_VERSION)
         }) {
             return Err(McpError::Protocol {
                 code: -32022,
@@ -1409,6 +1504,293 @@ impl McpClient {
 
 type SharedMcpClient = Arc<tokio::sync::Mutex<McpClient>>;
 
+struct PreparedParallelCall {
+    id: u64,
+    message: Value,
+    snapshot: crate::transport::ParallelHttpSnapshot,
+    timeout: Duration,
+    generation: u64,
+}
+
+struct PreparedKeepalivePing {
+    id: u64,
+    message: Value,
+    snapshot: crate::transport::StreamableHttpSnapshot,
+    timeout: Duration,
+    generation: u64,
+}
+
+enum ParallelCallFailure {
+    SessionExpired(McpError),
+    ConnectionDropped(McpError),
+    Terminal(McpError),
+}
+
+fn is_parallel_connection_drop(err: &McpError) -> bool {
+    if is_stale_transport_error(err) {
+        return true;
+    }
+    matches!(
+        err,
+        McpError::ConnectionError(msg)
+            if msg.starts_with("HTTP send failed:")
+                || msg.starts_with("Failed to read response:")
+    )
+}
+
+fn classify_parallel_transport_error(
+    is_modern: bool,
+    had_session_id: bool,
+    err: McpError,
+) -> ParallelCallFailure {
+    if is_modern {
+        return ParallelCallFailure::Terminal(err);
+    }
+    if had_session_id && matches!(err, McpError::ResourceNotFound(_)) {
+        return ParallelCallFailure::SessionExpired(err);
+    }
+    if is_parallel_connection_drop(&err) {
+        return ParallelCallFailure::ConnectionDropped(err);
+    }
+    ParallelCallFailure::Terminal(err)
+}
+
+async fn sync_rotated_session_id(
+    shared: &SharedMcpClient,
+    generation: u64,
+    previous: Option<&str>,
+    observed: Option<String>,
+) {
+    let Some(new_id) = observed else {
+        return;
+    };
+    if previous == Some(new_id.as_str()) {
+        return;
+    }
+    let mut client = shared.lock().await;
+    if client.connected && client.connection_generation == generation {
+        if let Some(transport) = client.transport.as_mut() {
+            transport.set_session_id(new_id);
+        }
+    }
+}
+
+async fn parse_streamable_messages(
+    shared: &SharedMcpClient,
+    id: u64,
+    messages: Vec<Value>,
+) -> Result<Value, McpError> {
+    for response in messages {
+        if !response.is_object() {
+            return Err(McpError::Protocol {
+                code: -32600,
+                message: "Invalid JSON-RPC message: expected object".to_string(),
+            });
+        }
+        if McpClient::response_matches_id(&response, id) {
+            return McpClient::parse_jsonrpc_result(response);
+        }
+        if response.get("method").and_then(Value::as_str).is_some() {
+            let mut client = shared.lock().await;
+            if let Some(reply) = client.handle_server_request_message(response).await {
+                client.transport_mut()?.send(reply).await?;
+            }
+            continue;
+        }
+        debug!(
+            "Ignoring MCP message while waiting for response id {}: {}",
+            id, response
+        );
+    }
+    Err(McpError::ConnectionError(
+        "No pending response. Call send() first.".to_string(),
+    ))
+}
+
+fn parallel_timeout_error(is_modern: bool, started: Instant, timeout: Duration) -> McpError {
+    if is_modern {
+        McpError::ConnectionError(format!(
+            "MCP tools/call timed out after {:.1}s",
+            timeout.as_secs_f64()
+        ))
+    } else {
+        McpError::ConnectionError(format!(
+            "MCP call timed out after {:.1}s (configured timeout: {:.1}s)",
+            started.elapsed().as_secs_f64(),
+            timeout.as_secs_f64()
+        ))
+    }
+}
+
+async fn execute_parallel_tool_call(
+    shared: &SharedMcpClient,
+    prepared: PreparedParallelCall,
+) -> Result<Value, ParallelCallFailure> {
+    let is_modern = prepared.snapshot.is_modern();
+    let had_session_id = prepared.snapshot.session_id().is_some();
+    let started = Instant::now();
+    let response = match tokio::time::timeout(
+        prepared.timeout,
+        prepared.snapshot.exchange(&prepared.message),
+    )
+    .await
+    {
+        Ok(Ok(response)) => response,
+        Ok(Err(err)) => {
+            return Err(classify_parallel_transport_error(
+                is_modern,
+                had_session_id,
+                err,
+            ));
+        }
+        Err(_) => {
+            return Err(ParallelCallFailure::Terminal(parallel_timeout_error(
+                is_modern,
+                started,
+                prepared.timeout,
+            )));
+        }
+    };
+
+    match response {
+        crate::transport::ParallelHttpResponse::Modern(reply) => {
+            let result =
+                McpClient::parse_modern_result(reply).map_err(ParallelCallFailure::Terminal)?;
+            McpClient::format_tool_call_result(result).map_err(ParallelCallFailure::Terminal)
+        }
+        crate::transport::ParallelHttpResponse::Streamable {
+            messages,
+            session_id,
+        } => {
+            sync_rotated_session_id(
+                shared,
+                prepared.generation,
+                prepared.snapshot.session_id(),
+                session_id,
+            )
+            .await;
+            let result = parse_streamable_messages(shared, prepared.id, messages)
+                .await
+                .map_err(ParallelCallFailure::Terminal)?;
+            McpClient::format_tool_call_result(result).map_err(ParallelCallFailure::Terminal)
+        }
+    }
+}
+
+/// Coordinates a single reconnect for concurrent calls that failed on
+/// `failed_generation`, preventing duplicate reconnect storms.
+async fn coordinate_reconnect(
+    shared: &SharedMcpClient,
+    available: &AtomicBool,
+    failed_generation: u64,
+) -> Result<bool, McpError> {
+    let mut client = shared.lock().await;
+    if !available.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
+    if !client.connected || client.connection_generation != failed_generation {
+        return Ok(client.connected);
+    }
+    let server = client
+        .config
+        .server_name
+        .as_deref()
+        .unwrap_or("unnamed")
+        .to_string();
+    warn!(
+        "MCP server '{server}' parallel HTTP session failed on generation {failed_generation}; reconnecting once"
+    );
+    client.reconnect_after_keepalive_failure().await?;
+    Ok(true)
+}
+
+async fn call_tool_shared(
+    shared: &SharedMcpClient,
+    available: &AtomicBool,
+    name: &str,
+    arguments: Value,
+) -> Result<Value, McpError> {
+    let mut retried_expired_session = false;
+    loop {
+        let prepared = {
+            let mut client = shared.lock().await;
+            match client.prepare_parallel_tool_call(name, &arguments)? {
+                Some(prepared) => prepared,
+                None => return client.call_tool(name, arguments).await,
+            }
+        };
+
+        let failed_generation = prepared.generation;
+        match execute_parallel_tool_call(shared, prepared).await {
+            Ok(value) => return Ok(value),
+            Err(ParallelCallFailure::Terminal(err)) => return Err(err),
+            Err(ParallelCallFailure::ConnectionDropped(err)) => {
+                let _ = coordinate_reconnect(shared, available, failed_generation).await;
+                return Err(err);
+            }
+            Err(ParallelCallFailure::SessionExpired(err)) => {
+                if retried_expired_session {
+                    return Err(err);
+                }
+                match coordinate_reconnect(shared, available, failed_generation).await {
+                    Ok(true) => {
+                        retried_expired_session = true;
+                    }
+                    Ok(false) | Err(_) => return Err(err),
+                }
+            }
+        }
+    }
+}
+
+async fn keepalive_probe_shared(shared: &SharedMcpClient) -> (Result<(), McpError>, Option<u64>) {
+    let prepared = {
+        let mut client = shared.lock().await;
+        match client.prepare_parallel_keepalive_ping() {
+            Some(prepared) => prepared,
+            None => return (client.keepalive_probe().await, None),
+        }
+    };
+    let generation = prepared.generation;
+    let outcome = tokio::time::timeout(
+        prepared.timeout,
+        prepared.snapshot.exchange(&prepared.message),
+    )
+    .await
+    .map_err(|_| {
+        McpError::ConnectionError(format!(
+            "MCP keepalive ping timed out after {}s",
+            MCP_KEEPALIVE_PROBE_TIMEOUT_SECS
+        ))
+    });
+    let (messages, session_id) = match outcome {
+        Ok(Ok(response)) => response,
+        Ok(Err(err)) | Err(err) => return (Err(err), Some(generation)),
+    };
+    sync_rotated_session_id(
+        shared,
+        generation,
+        prepared.snapshot.session_id(),
+        session_id,
+    )
+    .await;
+    match parse_streamable_messages(shared, prepared.id, messages).await {
+        Ok(_) => (Ok(()), Some(generation)),
+        Err(McpError::MethodNotFound(msg)) => {
+            let mut client = shared.lock().await;
+            if !client.server_has_tools {
+                return (Err(McpError::MethodNotFound(msg)), Some(generation));
+            }
+            client.ping_unsupported = true;
+            info!(
+                "MCP server does not implement optional ping; using tools/list for keepalive on this connection."
+            );
+            (client.keepalive_probe().await, Some(generation))
+        }
+        Err(err) => (Err(err), Some(generation)),
+    }
+}
+
 struct RegisteredMcpToolHandler {
     client: SharedMcpClient,
     server_name: String,
@@ -1448,16 +1830,19 @@ impl ToolHandler for RegisteredMcpToolHandler {
             self.approval_gate.as_ref(),
         )?;
 
-        let mut client = self.client.lock().await;
-        let result = client
-            .call_tool(&self.original_tool_name, params)
-            .await
-            .map_err(|err| {
-                ToolError::ExecutionFailed(crate::boundary::sanitize_model_text(&format!(
-                    "MCP tool '{}' failed: {}",
-                    self.original_tool_name, err
-                )))
-            })?;
+        let result = call_tool_shared(
+            &self.client,
+            &self.available,
+            &self.original_tool_name,
+            params,
+        )
+        .await
+        .map_err(|err| {
+            ToolError::ExecutionFailed(crate::boundary::sanitize_model_text(&format!(
+                "MCP tool '{}' failed: {}",
+                self.original_tool_name, err
+            )))
+        })?;
         let sanitized = crate::boundary::sanitize_model_value(result);
         Ok(match sanitized {
             Value::String(text) => text,
@@ -1473,3 +1858,7 @@ impl ToolHandler for RegisteredMcpToolHandler {
 #[cfg(all(test, any(coverage, feature = "coverage-gen")))]
 #[path = "client_impl_coverage_gen.rs"]
 mod coverage_gen_client_client_impl;
+
+#[cfg(test)]
+#[path = "tests/parallel_http_tests.rs"]
+mod parallel_http_tests;

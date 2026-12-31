@@ -84,18 +84,24 @@ fn spawn_keepalive_task(
                 break;
             }
             let was_up = available.load(Ordering::SeqCst);
+            let mut probed_generation = None;
             if was_up {
-                let probe = client.lock().await.keepalive_probe().await;
+                let (probe, generation) = keepalive_probe_shared(&client).await;
                 let Err(err) = probe else {
                     continue;
                 };
+                probed_generation = generation;
                 warn!("MCP server '{server_name}' keepalive failed ({err}); reconnecting");
             }
-            let reconnect = client
-                .lock()
-                .await
-                .reconnect_after_keepalive_failure()
-                .await;
+            let reconnect = {
+                let mut guard = client.lock().await;
+                if let Some(generation) = probed_generation {
+                    if guard.connected && guard.connection_generation != generation {
+                        continue;
+                    }
+                }
+                guard.reconnect_after_keepalive_failure().await
+            };
             wait = next_keepalive_wait(&server_name, was_up, wait, interval, &available, reconnect);
         }
     }))
@@ -665,6 +671,7 @@ impl McpManager {
             let supports_resources = new_client.supports_resources();
             let supports_prompts = new_client.supports_prompts();
             let mut client = managed.client.lock().await;
+            new_client.connection_generation = client.connection_generation.wrapping_add(1);
             *client = new_client;
             (supports_resources, supports_prompts)
         };

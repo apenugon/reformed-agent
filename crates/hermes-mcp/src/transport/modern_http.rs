@@ -8,8 +8,10 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{StatusCode, Url};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Duration;
 
+#[derive(Clone)]
 pub(super) struct ModernHttp {
     client: crate::http_security::ConfiguredHttpClient,
     url: Url,
@@ -17,7 +19,7 @@ pub(super) struct ModernHttp {
     configured_headers: Vec<(String, String)>,
     timeout: Duration,
     max_message_bytes: usize,
-    tool_headers: HashMap<String, Vec<ParameterHeader>>,
+    tool_headers: Arc<HashMap<String, Vec<ParameterHeader>>>,
 }
 
 impl ModernHttp {
@@ -33,7 +35,7 @@ impl ModernHttp {
             configured_headers: transport.headers.clone(),
             timeout: transport.sse_read_timeout,
             max_message_bytes: transport.max_message_bytes,
-            tool_headers: HashMap::new(),
+            tool_headers: Arc::new(HashMap::new()),
         })
     }
 
@@ -42,6 +44,50 @@ impl ModernHttp {
         message: &Value,
         probing: bool,
     ) -> Result<Option<Value>, McpError> {
+        if probing {
+            return self.probe(message).await;
+        }
+        let mut reply = self.exchange_call(message).await?;
+        if message["method"].as_str() == Some("tools/list")
+            && reply.pointer("/result/resultType").and_then(Value::as_str) == Some("complete")
+        {
+            self.accept_tool_schemas(&mut reply);
+        }
+        Ok(Some(reply))
+    }
+
+    async fn read_modern_reply(
+        &self,
+        message: &Value,
+    ) -> Result<(StatusCode, Option<Value>), McpError> {
+        let (id, mut response) = self.send_request(message).await?;
+        let status = response.status();
+        let reply = match read_ok_reply(&mut response, id, self.max_message_bytes).await? {
+            Some(reply) => Some(reply),
+            None if is_compatibility_status(status) => {
+                read_compatibility_error(&mut response, status, self.max_message_bytes).await?
+            }
+            None => return Err(http_status_error(status)),
+        };
+        let finalized = reply.map(|reply| finalize_reply(reply, id)).transpose()?;
+        Ok((status, finalized))
+    }
+
+    pub(super) async fn probe(&self, message: &Value) -> Result<Option<Value>, McpError> {
+        Ok(self.read_modern_reply(message).await?.1)
+    }
+
+    /// Executes a read-only modern MCP HTTP request without mutating local
+    /// transport state, so callers may invoke `tools/call` concurrently.
+    pub(super) async fn exchange_call(&self, message: &Value) -> Result<Value, McpError> {
+        let (status, reply) = self.read_modern_reply(message).await?;
+        reply.ok_or_else(|| http_status_error(status))
+    }
+
+    async fn send_request<'a>(
+        &self,
+        message: &'a Value,
+    ) -> Result<(&'a Value, reqwest::Response), McpError> {
         let id = message.get("id").ok_or_else(|| {
             McpError::InvalidParams("Modern MCP HTTP requires a request ID".to_string())
         })?;
@@ -60,7 +106,7 @@ impl ModernHttp {
         let body =
             serde_json::to_vec(message).map_err(|err| McpError::Serialization(err.to_string()))?;
         enforce_message_size(body.len(), self.max_message_bytes)?;
-        let mut response = self
+        let response = self
             .client
             .for_url(&self.url)
             .post(self.url.clone())
@@ -77,61 +123,7 @@ impl ModernHttp {
                 status.as_u16()
             )));
         }
-        let compatibility_status = matches!(
-            status,
-            StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
-        );
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default();
-        let is_sse = is_event_stream(content_type);
-        let is_json = content_type
-            .split(';')
-            .next()
-            .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"));
-        let limit = self.max_message_bytes;
-
-        let mut reply = if status == StatusCode::OK && is_sse {
-            read_scoped_stream(&mut response, id, limit).await?
-        } else if status == StatusCode::OK && is_json {
-            let bytes = read_bounded_body(&mut response, limit).await?;
-            serde_json::from_slice(&bytes).map_err(|_| invalid_result())?
-        } else if compatibility_status {
-            let bytes = read_bounded_body(&mut response, limit).await?;
-            let parsed = serde_json::from_slice::<Value>(&bytes).ok();
-            let code = parsed
-                .as_ref()
-                .and_then(|reply| reply.pointer("/error/code"))
-                .and_then(Value::as_i64);
-            let is_modern_error = matches!(code, Some(-32022..=-32020))
-                || (status == StatusCode::NOT_FOUND && code == Some(-32601));
-            match (parsed, is_modern_error, probing) {
-                (Some(reply), true, _) => reply,
-                (_, false, true) => return Ok(None),
-                _ => return Err(http_status_error(status)),
-            }
-        } else {
-            return Err(http_status_error(status));
-        };
-        if !response_matches(&reply, id) {
-            return Err(invalid_result());
-        }
-        if let Some(error) = reply.get_mut("error") {
-            let code = error
-                .get("code")
-                .and_then(Value::as_i64)
-                .ok_or_else(invalid_result)?;
-            // Remote error text may contain request parameters or credentials.
-            *error = serde_json::json!({"code": code, "message": format!("MCP HTTP error {code}")});
-        }
-        if method == "tools/list"
-            && reply.pointer("/result/resultType").and_then(Value::as_str) == Some("complete")
-        {
-            self.accept_tool_schemas(&mut reply);
-        }
-        Ok(Some(reply))
+        Ok((id, response))
     }
 
     fn accept_tool_schemas(&mut self, reply: &mut Value) {
@@ -141,7 +133,7 @@ impl ModernHttp {
         else {
             return;
         };
-        self.tool_headers.clear();
+        let mut tool_headers = HashMap::new();
         let mut seen = HashSet::new();
         let mut duplicates = HashSet::new();
         for tool in tools.iter() {
@@ -161,7 +153,7 @@ impl ModernHttp {
             }
             match ParameterHeader::from_schema(&tool["inputSchema"]) {
                 Ok(headers) => {
-                    self.tool_headers.insert(name.to_string(), headers);
+                    tool_headers.insert(name.to_string(), headers);
                     true
                 }
                 Err(reason) => {
@@ -170,7 +162,74 @@ impl ModernHttp {
                 }
             }
         });
+        self.tool_headers = Arc::new(tool_headers);
     }
+}
+
+fn is_compatibility_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+    )
+}
+
+async fn read_ok_reply(
+    response: &mut reqwest::Response,
+    id: &Value,
+    limit: usize,
+) -> Result<Option<Value>, McpError> {
+    if response.status() != StatusCode::OK {
+        return Ok(None);
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if is_event_stream(content_type) {
+        return read_scoped_stream(response, id, limit).await.map(Some);
+    }
+    let is_json = content_type
+        .split(';')
+        .next()
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"));
+    if is_json {
+        let bytes = read_bounded_body(response, limit).await?;
+        let reply = serde_json::from_slice(&bytes).map_err(|_| invalid_result())?;
+        return Ok(Some(reply));
+    }
+    Ok(None)
+}
+
+async fn read_compatibility_error(
+    response: &mut reqwest::Response,
+    status: StatusCode,
+    limit: usize,
+) -> Result<Option<Value>, McpError> {
+    let bytes = read_bounded_body(response, limit).await?;
+    let parsed = serde_json::from_slice::<Value>(&bytes).ok();
+    let code = parsed
+        .as_ref()
+        .and_then(|reply| reply.pointer("/error/code"))
+        .and_then(Value::as_i64);
+    let is_modern_error = matches!(code, Some(-32022..=-32020))
+        || (status == StatusCode::NOT_FOUND && code == Some(-32601));
+    Ok(parsed.filter(|_| is_modern_error))
+}
+
+fn finalize_reply(mut reply: Value, id: &Value) -> Result<Value, McpError> {
+    if !response_matches(&reply, id) {
+        return Err(invalid_result());
+    }
+    if let Some(error) = reply.get_mut("error") {
+        let code = error
+            .get("code")
+            .and_then(Value::as_i64)
+            .ok_or_else(invalid_result)?;
+        // Remote error text may contain request parameters or credentials.
+        *error = serde_json::json!({"code": code, "message": format!("MCP HTTP error {code}")});
+    }
+    Ok(reply)
 }
 
 fn request_headers(
@@ -352,6 +411,7 @@ mod tests {
             let responses = [
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"ping\"}\n\n".to_string(),
                 format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{\"pad\":\"{pad}\"}}}}\n\n"),
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string(),
             ];
             for response in responses {
                 let (mut stream, _) = server.accept().await.unwrap();
@@ -379,6 +439,9 @@ mod tests {
 
         let oversized_err = modern.exchange(&req, false).await.unwrap_err();
         assert!(matches!(oversized_err, McpError::Protocol { .. }));
+
+        let plain_err = modern.exchange(&req, false).await.unwrap_err();
+        assert!(matches!(plain_err, McpError::ConnectionError(_)));
 
         stub.await.unwrap();
     }

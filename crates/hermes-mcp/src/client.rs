@@ -867,6 +867,11 @@ pub struct McpClient {
     supports_prompts: bool,
     /// Bound on `connect`, from building the transport to tool discovery.
     pub(crate) connect_timeout: Duration,
+    /// Monotonic connection epoch incremented on connect, disconnect and
+    /// reconnect to coordinate concurrent parallel HTTP recovery.
+    connection_generation: u64,
+    #[cfg(test)]
+    call_timeout_override: Option<Duration>,
 }
 
 include!("client/client_impl.rs");

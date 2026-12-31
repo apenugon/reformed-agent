@@ -527,6 +527,194 @@ fn enforce_message_size(content_length: usize, max_message_bytes: usize) -> Resu
 // McpTransport trait
 // ---------------------------------------------------------------------------
 
+/// Opaque immutable snapshot of a concurrent-safe HTTP MCP transport.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct ParallelHttpSnapshot(ParallelHttpKind);
+
+#[derive(Clone)]
+enum ParallelHttpKind {
+    Modern(ModernHttp),
+    Streamable(StreamableHttpSnapshot),
+}
+
+#[derive(Clone)]
+pub(crate) struct StreamableHttpSnapshot {
+    url: String,
+    auth_token: Option<String>,
+    headers: Vec<(String, String)>,
+    client: ConfiguredHttpClient,
+    session_id: Option<String>,
+    protocol_version: Option<&'static str>,
+    sse_read_timeout: Duration,
+    max_message_bytes: usize,
+}
+
+pub(crate) enum ParallelHttpResponse {
+    Modern(Value),
+    Streamable {
+        messages: Vec<Value>,
+        session_id: Option<String>,
+    },
+}
+
+impl ParallelHttpSnapshot {
+    pub(crate) fn is_modern(&self) -> bool {
+        matches!(self.0, ParallelHttpKind::Modern(_))
+    }
+
+    pub(crate) fn session_id(&self) -> Option<&str> {
+        match &self.0 {
+            ParallelHttpKind::Modern(_) => None,
+            ParallelHttpKind::Streamable(streamable) => streamable.session_id.as_deref(),
+        }
+    }
+
+    pub(crate) fn into_streamable(self) -> Option<StreamableHttpSnapshot> {
+        match self.0 {
+            ParallelHttpKind::Modern(_) => None,
+            ParallelHttpKind::Streamable(streamable) => Some(streamable),
+        }
+    }
+
+    pub(crate) async fn exchange(&self, message: &Value) -> Result<ParallelHttpResponse, McpError> {
+        match &self.0 {
+            ParallelHttpKind::Modern(modern) => modern
+                .exchange_call(message)
+                .await
+                .map(ParallelHttpResponse::Modern),
+            ParallelHttpKind::Streamable(streamable) => {
+                let (messages, session_id) = streamable.exchange(message).await?;
+                Ok(ParallelHttpResponse::Streamable {
+                    messages,
+                    session_id,
+                })
+            }
+        }
+    }
+}
+
+struct StreamableAuth<'a> {
+    headers: &'a [(String, String)],
+    auth_token: Option<&'a str>,
+    session_id: Option<&'a str>,
+    protocol_version: Option<&'static str>,
+}
+
+impl StreamableAuth<'_> {
+    fn apply(&self, mut builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        for (name, value) in self.headers {
+            if !name.eq_ignore_ascii_case(MCP_PROTOCOL_VERSION_HEADER) {
+                builder = builder.header(name.as_str(), value.as_str());
+            }
+        }
+        if let Some(token) = self.auth_token {
+            builder = builder.header("Authorization", format!("Bearer {}", token));
+        }
+        if let Some(session_id) = self.session_id {
+            builder = builder.header("Mcp-Session-Id", session_id);
+        }
+        if let Some(version) = self.protocol_version {
+            builder = builder.header(MCP_PROTOCOL_VERSION_HEADER, version);
+        }
+        builder
+    }
+
+    fn build_request(
+        &self,
+        client: &ConfiguredHttpClient,
+        method: reqwest::Method,
+        url: &reqwest::Url,
+        body: Option<&[u8]>,
+    ) -> reqwest::RequestBuilder {
+        let mut builder = client.for_url(url).request(method, url.clone());
+        if let Some(payload) = body {
+            builder = builder
+                .header("Content-Type", "application/json")
+                .body(payload.to_vec());
+        }
+        builder = builder.header("Accept", "application/json, text/event-stream");
+        self.apply(builder)
+    }
+}
+
+impl StreamableHttpSnapshot {
+    pub(crate) fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
+    fn auth(&self) -> StreamableAuth<'_> {
+        StreamableAuth {
+            headers: &self.headers,
+            auth_token: self.auth_token.as_deref(),
+            session_id: self.session_id.as_deref(),
+            protocol_version: self.protocol_version,
+        }
+    }
+
+    pub(crate) async fn exchange(
+        &self,
+        message: &Value,
+    ) -> Result<(Vec<Value>, Option<String>), McpError> {
+        let deadline = tokio::time::Instant::now() + self.sse_read_timeout;
+        let post_url = validate_configured_http_url(&self.url, "MCP HTTP endpoint")?;
+        let payload = serde_json::to_vec(message)?;
+        let auth = self.auth();
+        let mut response = send_same_origin_request(
+            RedirectRequest {
+                url: post_url,
+                method: reqwest::Method::POST,
+                body: Some(payload),
+                deadline,
+            },
+            |method, u, b| auth.build_request(&self.client, method, u, b),
+        )
+        .await?;
+        let status = response.status();
+        if !status.is_success() {
+            let error_cap = self.max_message_bytes.min(ERROR_BODY_MAX_BYTES);
+            let body = read_non_success_body(&mut response, error_cap, deadline).await?;
+            return Err(classify_http_status_error(status, &body));
+        }
+        decode_streamable_post_response(response, self.max_message_bytes, deadline).await
+    }
+}
+
+async fn decode_streamable_post_response(
+    mut response: reqwest::Response,
+    max_message_bytes: usize,
+    deadline: tokio::time::Instant,
+) -> Result<(Vec<Value>, Option<String>), McpError> {
+    let session_id = response
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    if response.status() == reqwest::StatusCode::ACCEPTED {
+        // No reply here, whatever the body says (an older server writes
+        // "Accepted"); one may follow on the held stream.
+        return Ok((Vec::new(), session_id));
+    }
+    let is_sse = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(is_event_stream);
+
+    let bytes = read_http_sse_post_body(&mut response, is_sse, max_message_bytes, deadline).await?;
+    let body = String::from_utf8(bytes).map_err(|e| McpError::Protocol {
+        code: -32700,
+        message: format!("Invalid UTF-8 in response: {}", e),
+    })?;
+    if body.trim().is_empty() {
+        // 202 Accepted for a notification or a response: nothing to read.
+        return Ok((Vec::new(), session_id));
+    }
+    // An older server may send SSE framing without the content type.
+    let is_sse = is_sse || body.lines().any(|line| line.starts_with("data:"));
+    Ok((http_reply_messages(&body, is_sse)?, session_id))
+}
+
 /// Transport trait for MCP communication.
 ///
 /// Implementations handle the low-level details of sending and receiving
@@ -544,6 +732,17 @@ pub trait McpTransport: Send + Sync {
     async fn probe_modern_http(&mut self, _message: Value) -> Result<Option<Value>, McpError> {
         Ok(None)
     }
+
+    /// Snapshot immutable HTTP transport state for concurrent requests when
+    /// this transport can safely multiplex HTTP POST exchanges.
+    #[doc(hidden)]
+    fn parallel_http_snapshot(&self) -> Option<ParallelHttpSnapshot> {
+        None
+    }
+
+    /// Record a rotated `Mcp-Session-Id` returned by a concurrent HTTP reply.
+    #[doc(hidden)]
+    fn set_session_id(&mut self, _session_id: String) {}
 
     /// Send a JSON-RPC message.
     async fn send(&mut self, message: Value) -> Result<(), McpError>;
@@ -1352,23 +1551,18 @@ impl HttpSseTransport {
         }
     }
 
+    fn auth(&self) -> StreamableAuth<'_> {
+        StreamableAuth {
+            headers: &self.headers,
+            auth_token: self.auth_token.as_deref(),
+            session_id: self.session_id.as_deref(),
+            protocol_version: self.protocol_version,
+        }
+    }
+
     /// Add the authentication, configured, session and protocol headers.
-    fn with_auth(&self, mut builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        for (name, value) in &self.headers {
-            if !name.eq_ignore_ascii_case(MCP_PROTOCOL_VERSION_HEADER) {
-                builder = builder.header(name.as_str(), value.as_str());
-            }
-        }
-        if let Some(ref token) = self.auth_token {
-            builder = builder.header("Authorization", format!("Bearer {}", token));
-        }
-        if let Some(ref session_id) = self.session_id {
-            builder = builder.header("Mcp-Session-Id", session_id.as_str());
-        }
-        if let Some(version) = self.protocol_version {
-            builder = builder.header(MCP_PROTOCOL_VERSION_HEADER, version);
-        }
-        builder
+    fn with_auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        self.auth().apply(builder)
     }
 
     /// Build a request with optional authentication and body.
@@ -1378,14 +1572,7 @@ impl HttpSseTransport {
         url: &reqwest::Url,
         body: Option<&[u8]>,
     ) -> reqwest::RequestBuilder {
-        let mut builder = self.client.for_url(url).request(method, url.clone());
-        if let Some(payload) = body {
-            builder = builder
-                .header("Content-Type", "application/json")
-                .body(payload.to_vec());
-        }
-        builder = builder.header("Accept", "application/json, text/event-stream");
-        self.with_auth(builder)
+        self.auth().build_request(&self.client, method, url, body)
     }
 
     async fn post(
@@ -1719,6 +1906,40 @@ impl McpTransport for HttpSseTransport {
         self.protocol_version = Some(version);
     }
 
+    fn parallel_http_snapshot(&self) -> Option<ParallelHttpSnapshot> {
+        if !self.started {
+            return None;
+        }
+        if let Some(modern) = &self.modern_http {
+            return Some(ParallelHttpSnapshot(ParallelHttpKind::Modern(
+                modern.clone(),
+            )));
+        }
+        if !self.kind_known
+            || self.legacy_sse
+            || self.legacy_stream.is_some()
+            || !self.pending.is_empty()
+        {
+            return None;
+        }
+        Some(ParallelHttpSnapshot(ParallelHttpKind::Streamable(
+            StreamableHttpSnapshot {
+                url: self.post_url(),
+                auth_token: self.auth_token.clone(),
+                headers: self.headers.clone(),
+                client: self.client.clone(),
+                session_id: self.session_id.clone(),
+                protocol_version: self.protocol_version,
+                sse_read_timeout: self.sse_read_timeout,
+                max_message_bytes: self.max_message_bytes,
+            },
+        )))
+    }
+
+    fn set_session_id(&mut self, session_id: String) {
+        self.session_id = Some(session_id);
+    }
+
     async fn probe_modern_http(&mut self, message: Value) -> Result<Option<Value>, McpError> {
         let Some(modern) = self.modern_http.as_mut() else {
             return Ok(None);
@@ -1775,40 +1996,14 @@ impl McpTransport for HttpSseTransport {
             return Ok(());
         }
         let deadline = tokio::time::Instant::now() + self.sse_read_timeout;
-        let mut response = self.post_with_legacy_fallback(&message, deadline).await?;
+        let response = self.post_with_legacy_fallback(&message, deadline).await?;
         self.kind_known = true;
-        if let Some(session_id) = response
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|v| v.to_str().ok())
-        {
-            self.session_id = Some(session_id.to_string());
+        let (messages, session_id) =
+            decode_streamable_post_response(response, self.max_message_bytes, deadline).await?;
+        if let Some(session_id) = session_id {
+            self.session_id = Some(session_id);
         }
-        if response.status() == reqwest::StatusCode::ACCEPTED {
-            // No reply here, whatever the body says (an older server writes
-            // "Accepted"); one may follow on the held stream.
-            return Ok(());
-        }
-        let is_sse = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(is_event_stream);
-
-        let bytes =
-            read_http_sse_post_body(&mut response, is_sse, self.max_message_bytes, deadline)
-                .await?;
-        let body = String::from_utf8(bytes).map_err(|e| McpError::Protocol {
-            code: -32700,
-            message: format!("Invalid UTF-8 in response: {}", e),
-        })?;
-        if body.trim().is_empty() {
-            // 202 Accepted for a notification or a response: nothing to read.
-            return Ok(());
-        }
-        // An older server may send SSE framing without the content type.
-        let is_sse = is_sse || body.lines().any(|line| line.starts_with("data:"));
-        self.pending.extend(http_reply_messages(&body, is_sse)?);
+        self.pending.extend(messages);
         Ok(())
     }
 
