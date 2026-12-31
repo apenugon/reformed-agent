@@ -726,50 +726,21 @@ impl AgentLoop {
 #[cfg(test)]
 mod platform_hint_tests {
     use super::*;
-    use futures::stream::BoxStream;
 
-    struct NoopProvider;
-
-    #[async_trait::async_trait]
-    impl LlmProvider for NoopProvider {
-        async fn chat_completion(
-            &self,
-            _messages: &[Message],
-            _tools: &[ToolSchema],
-            _max_tokens: Option<u32>,
-            _temperature: Option<f64>,
-            _model: Option<&str>,
-            _extra_body: Option<&serde_json::Value>,
-        ) -> Result<LlmResponse, AgentError> {
-            unreachable!("prompt test does not call provider")
-        }
-
-        fn chat_completion_stream(
-            &self,
-            _messages: &[Message],
-            _tools: &[ToolSchema],
-            _max_tokens: Option<u32>,
-            _temperature: Option<f64>,
-            _model: Option<&str>,
-            _extra_body: Option<&serde_json::Value>,
-        ) -> BoxStream<'static, Result<StreamChunk, AgentError>> {
-            futures::stream::empty().boxed()
-        }
-    }
-
-    fn prompt_for_platform(platform: Option<&str>) -> String {
+    fn prompt_for_platform(provider: &Arc<dyn LlmProvider>, platform: Option<&str>) -> String {
         let cfg = AgentConfig {
             platform: platform.map(str::to_string),
             skip_memory: true,
             skip_context_files: true,
             ..Default::default()
         };
-        let agent = AgentLoop::new(cfg, Arc::new(ToolRegistry::new()), Arc::new(NoopProvider));
+        let agent = AgentLoop::new(cfg, Arc::new(ToolRegistry::new()), Arc::clone(provider));
         agent.build_system_prompt("", &[], "gpt-5.4")
     }
 
     #[test]
     fn platform_hint_surfaces_media_delivery_guidance_on_chat_platforms() {
+        let provider: Arc<dyn LlmProvider> = Arc::new(OpenAiProvider::new(""));
         for platform in [
             "telegram",
             "discord",
@@ -789,7 +760,7 @@ mod platform_hint_tests {
             "bluebubbles",
             "google_chat",
         ] {
-            let prompt = prompt_for_platform(Some(platform));
+            let prompt = prompt_for_platform(&provider, Some(platform));
             assert!(
                 prompt.contains("MEDIA:/path/to/file"),
                 "{platform}: {prompt}"
@@ -800,11 +771,11 @@ mod platform_hint_tests {
             );
         }
         for platform in [Some("cli"), Some("email"), Some("sms"), Some("http"), None] {
-            let prompt = prompt_for_platform(platform);
+            let prompt = prompt_for_platform(&provider, platform);
             assert!(!prompt.contains("MEDIA:"), "{platform:?}: {prompt}");
         }
-        assert!(prompt_for_platform(Some("cli")).contains("CLI AI Agent"));
-        assert!(prompt_for_platform(Some("email")).contains("over email"));
-        assert!(prompt_for_platform(Some("sms")).contains("over SMS"));
+        assert!(prompt_for_platform(&provider, Some("cli")).contains("CLI AI Agent"));
+        assert!(prompt_for_platform(&provider, Some("email")).contains("over email"));
+        assert!(prompt_for_platform(&provider, Some("sms")).contains("over SMS"));
     }
 }

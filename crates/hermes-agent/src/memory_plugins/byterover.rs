@@ -279,7 +279,7 @@ fn run_brv_with_key(
 }
 
 /// Run a `brv` CLI command. Returns `(success, output_or_error)`.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(all(test, unix))]
 fn run_brv(args: &[&str], timeout_secs: u64, cwd: &str) -> (bool, String) {
     run_brv_with_key(args, timeout_secs, cwd, None)
 }
