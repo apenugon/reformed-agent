@@ -172,6 +172,18 @@ export const appendChildNode = (node: DOMElement, childNode: DOMElement): void =
   markDirty(node)
 }
 
+function countYogaChildrenBefore(node: DOMElement, index: number): number {
+  let yogaIndex = 0
+
+  for (let i = 0; i < index; i++) {
+    if (node.childNodes[i]?.yogaNode) {
+      yogaIndex++
+    }
+  }
+
+  return yogaIndex
+}
+
 export const insertBeforeNode = (node: DOMElement, newChildNode: DOMNode, beforeChildNode: DOMNode): void => {
   if (newChildNode.parentNode) {
     removeChildNode(newChildNode.parentNode, newChildNode)
@@ -187,15 +199,7 @@ export const insertBeforeNode = (node: DOMElement, newChildNode: DOMNode, before
     // We can't use DOM index directly because some children (like ink-progress,
     // ink-link, ink-virtual-text) don't have yogaNodes, so DOM indices don't
     // match yoga indices.
-    let yogaIndex = 0
-
-    if (newChildNode.yogaNode && node.yogaNode) {
-      for (let i = 0; i < index; i++) {
-        if (node.childNodes[i]?.yogaNode) {
-          yogaIndex++
-        }
-      }
-    }
+    const yogaIndex = newChildNode.yogaNode && node.yogaNode ? countYogaChildrenBefore(node, index) : 0
 
     node.childNodes.splice(index, 0, newChildNode)
 

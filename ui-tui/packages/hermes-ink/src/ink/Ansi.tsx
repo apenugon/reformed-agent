@@ -184,6 +184,31 @@ type AnsiParseState = {
   hyperlink: string | undefined
 }
 
+function applySgrSequence(seq: string, state: AnsiParseState): void {
+  const params = seq.slice(2, -1)
+  const firstParam = params.charCodeAt(0)
+
+  if (params.length === 0 || (firstParam !== 63 && firstParam !== 62 && firstParam !== 61)) {
+    state.style = applySGR(params, state.style)
+  }
+}
+
+function applyOscSequence(seq: string, state: AnsiParseState): void {
+  let content = seq.slice(2)
+
+  if (content.endsWith('\x07')) {
+    content = content.slice(0, -1)
+  } else if (content.endsWith('\x1b\\')) {
+    content = content.slice(0, -2)
+  }
+
+  const action = parseOSC(content)
+
+  if (action?.type === 'link') {
+    state.hyperlink = action.action.type === 'start' ? action.action.url : undefined
+  }
+}
+
 function applySequenceState(seq: string, state: AnsiParseState): void {
   if (seq.length < 3 || seq.charCodeAt(0) !== C0.ESC) {
     return
@@ -192,30 +217,32 @@ function applySequenceState(seq: string, state: AnsiParseState): void {
   const second = seq.charCodeAt(1)
 
   if (second === 0x5b && seq.charCodeAt(seq.length - 1) === 0x6d) {
-    const params = seq.slice(2, -1)
-    const firstParam = params.charCodeAt(0)
-
-    if (params.length === 0 || (firstParam !== 63 && firstParam !== 62 && firstParam !== 61)) {
-      state.style = applySGR(params, state.style)
-    }
+    applySgrSequence(seq, state)
 
     return
   }
 
   if (second === 0x5d) {
-    let content = seq.slice(2)
+    applyOscSequence(seq, state)
+  }
+}
 
-    if (content.endsWith('\x07')) {
-      content = content.slice(0, -1)
-    } else if (content.endsWith('\x1b\\')) {
-      content = content.slice(0, -2)
-    }
+function appendSpanText(spans: Span[], text: string, state: AnsiParseState): void {
+  const props = textStyleToSpanProps(state.style)
 
-    const action = parseOSC(content)
+  if (state.hyperlink) {
+    props.hyperlink = state.hyperlink
+  }
 
-    if (action?.type === 'link') {
-      state.hyperlink = action.action.type === 'start' ? action.action.url : undefined
-    }
+  const lastSpan = spans[spans.length - 1]
+
+  if (lastSpan && propsEqual(lastSpan.props, props)) {
+    lastSpan.text += text
+  } else {
+    spans.push({
+      text,
+      props
+    })
   }
 }
 
@@ -238,25 +265,8 @@ export function parseToSpans(input: string): Span[] {
 
     const text = token.value.includes('\x07') ? token.value.replaceAll('\x07', '') : token.value
 
-    if (!text) {
-      continue
-    }
-
-    const props = textStyleToSpanProps(state.style)
-
-    if (state.hyperlink) {
-      props.hyperlink = state.hyperlink
-    }
-
-    const lastSpan = spans[spans.length - 1]
-
-    if (lastSpan && propsEqual(lastSpan.props, props)) {
-      lastSpan.text += text
-    } else {
-      spans.push({
-        text,
-        props
-      })
+    if (text) {
+      appendSpanText(spans, text, state)
     }
   }
 

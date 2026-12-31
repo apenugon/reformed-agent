@@ -44,31 +44,19 @@ function refColor(color: TermioColor): string | undefined {
   return undefined
 }
 
+const BOOL_STYLE_KEYS = ['bold', 'dim', 'italic', 'strikethrough', 'inverse'] as const
+
 function refProps(style: TextStyle, hyperlink?: string): Record<string, unknown> {
   const props: Record<string, unknown> = {}
 
-  if (style.bold) {
-    props['bold'] = true
-  }
-
-  if (style.dim) {
-    props['dim'] = true
-  }
-
-  if (style.italic) {
-    props['italic'] = true
+  for (const key of BOOL_STYLE_KEYS) {
+    if (style[key]) {
+      props[key] = true
+    }
   }
 
   if (style.underline !== 'none') {
     props['underline'] = true
-  }
-
-  if (style.strikethrough) {
-    props['strikethrough'] = true
-  }
-
-  if (style.inverse) {
-    props['inverse'] = true
   }
 
   const fg = refColor(style.fg)

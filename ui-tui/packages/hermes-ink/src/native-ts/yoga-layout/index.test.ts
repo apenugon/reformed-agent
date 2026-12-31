@@ -53,6 +53,21 @@ function buildDepthTree(depth: number, leafCount: number): { root: Node; leaves:
   return { root, leaves }
 }
 
+function buildTranscriptMessageBox(): { box: Node; lastLine: Node } {
+  const box = Yoga.Node.create()
+  box.setFlexDirection(FlexDirection.Column)
+  let lastLine!: Node
+
+  for (let j = 0; j < 5; j++) {
+    const line = Yoga.Node.create()
+    line.setMeasureFunc(w => ({ width: Math.min(w || 80, 80), height: 2 }))
+    box.insertChild(line, j)
+    lastLine = line
+  }
+
+  return { box, lastLine }
+}
+
 function buildTranscriptTree(numMsgs: number): { root: Node; inputLeaf: Node; streamLeaf: Node } {
   const root = Yoga.Node.create()
   root.setFlexDirection(FlexDirection.Column)
@@ -76,17 +91,9 @@ function buildTranscriptTree(numMsgs: number): { root: Node; inputLeaf: Node; st
   let streamLeaf!: Node
 
   for (let i = 0; i < numMsgs; i++) {
-    const box = Yoga.Node.create()
-    box.setFlexDirection(FlexDirection.Column)
-
-    for (let j = 0; j < 5; j++) {
-      const line = Yoga.Node.create()
-      line.setMeasureFunc(w => ({ width: Math.min(w || 80, 80), height: 2 }))
-      box.insertChild(line, j)
-      streamLeaf = line
-    }
-
+    const { box, lastLine } = buildTranscriptMessageBox()
     content.insertChild(box, i)
+    streamLeaf = lastLine
   }
 
   const composer = Yoga.Node.create()
@@ -236,7 +243,7 @@ describe('yoga-layout performance caches and parity', () => {
     }
   })
 
-  it('handles Display.Contents updates, Display.None toggling, scale changes, and node reset', () => {
+  it('handles Display.Contents updates, Display.None toggling, and scale changes', () => {
     const config = Yoga.Config.create()
     const root = Yoga.Node.create(config)
     root.setFlexDirection(FlexDirection.Column)
@@ -264,7 +271,6 @@ describe('yoga-layout performance caches and parity', () => {
     expect(inner.getComputedHeight()).toBe(2)
     expect(hidden.getComputedHeight()).toBe(3)
 
-    // Mutate child inside Display.Contents — roundLayout must not skip it
     leafHeight = 5
     inner.markDirty()
     hidden.setDisplay(Display.None)
@@ -273,12 +279,23 @@ describe('yoga-layout performance caches and parity', () => {
     expect(hidden.getComputedHeight()).toBe(0)
     expect(hiddenChild.getComputedHeight()).toBe(0)
 
-    // Change pointScaleFactor — roundLayout must re-round with new scale
     config.setPointScaleFactor(2)
     root.calculateLayout(80, undefined)
     expect(inner.getComputedHeight()).toBe(5)
 
-    // Verify unsetMeasureFunc, undefined measure return fallback, and reset()
+    root.freeRecursive()
+  })
+
+  it('handles unsetMeasureFunc, undefined measure return fallback, and node reset', () => {
+    const root = Yoga.Node.create()
+    root.setFlexDirection(FlexDirection.Column)
+    root.setWidth(80)
+
+    const inner = Yoga.Node.create()
+    inner.setMeasureFunc(() => ({ width: 20, height: 2 }))
+    root.insertChild(inner, 0)
+    root.calculateLayout(80, undefined)
+
     inner.unsetMeasureFunc()
     inner.setMeasureFunc(() => ({}) as unknown as { width: number; height: number })
     root.calculateLayout(80, undefined)
@@ -316,6 +333,34 @@ describe('yoga-layout performance caches and parity', () => {
     root.setFlexDirection(FlexDirection.Column)
     root.calculateLayout(80, undefined)
     expect(root.getComputedHeight()).toBe(6)
+
+    root.freeRecursive()
+  })
+
+  it('re-measures flex-grown children inside auto-sized parents when main size changes', () => {
+    const root = Yoga.Node.create()
+    root.setFlexDirection(FlexDirection.Column)
+    root.setWidth(100)
+
+    const row = Yoga.Node.create()
+    row.setFlexDirection(FlexDirection.Row)
+    row.setWidth(100)
+    root.insertChild(row, 0)
+
+    const grown = Yoga.Node.create()
+    grown.setFlexGrow(1)
+    grown.setFlexDirection(FlexDirection.Column)
+    grown.insertChild(makeWrappingLeaf(60, 40), 0)
+    row.insertChild(grown, 0)
+
+    const sibling = Yoga.Node.create()
+    sibling.setWidth(20)
+    sibling.setHeight(1)
+    row.insertChild(sibling, 1)
+
+    root.calculateLayout(100, undefined)
+    expect(grown.getComputedWidth()).toBe(80)
+    expect(grown.getComputedHeight()).toBe(1)
 
     root.freeRecursive()
   })

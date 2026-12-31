@@ -729,50 +729,50 @@ function expandRowDamage(screen: Screen, startX: number, endX: number, y: number
   }
 }
 
+function canWriteAsciiLine(line: string, x: number, y: number): boolean {
+  return line.length > 0 && Number.isInteger(x) && Number.isInteger(y) && isSimplePrintableAscii(line)
+}
+
+function writeAsciiCellFallback(screen: Screen, char: string, offsetX: number, y: number, styleId: number): void {
+  setCellAt(screen, offsetX, y, {
+    char,
+    styleId,
+    width: CellWidth.Narrow,
+    hyperlink: undefined
+  })
+}
+
 function writeAsciiLineToScreen(screen: Screen, line: string, x: number, y: number, stylePool: StylePool): number {
   const endOffset = x + line.length
+  const startX = Math.max(0, x)
+  const endX = Math.min(endOffset, screen.width)
 
-  if (y < 0 || y >= screen.height) {
+  if (y < 0 || y >= screen.height || startX >= endX) {
     return endOffset
   }
 
-  const w = screen.width
   const cells = screen.cells
   const written = screen.written
   const charPool = screen.charPool
   const emptyStyleId = stylePool.none
   const packedStyle = emptyStyleId << 17
-  const rowBase = y * w
-  let offsetX = x
+  const rowBase = y * screen.width
 
-  for (let i = 0; i < line.length && offsetX < w; i++) {
-    if (offsetX >= 0) {
-      const idx = rowBase + offsetX
-      const ci = idx << 1
+  for (let offsetX = startX; offsetX < endX; offsetX++) {
+    const idx = rowBase + offsetX
+    const ci = idx << 1
+    const ch = line[offsetX - x]!
 
-      if ((cells[ci + 1]! & 3) === CellWidth.Narrow) {
-        cells[ci] = charPool.intern(line[i]!)
-        cells[ci + 1] = packedStyle
-        written[idx] = 1
-      } else {
-        setCellAt(screen, offsetX, y, {
-          char: line[i]!,
-          styleId: emptyStyleId,
-          width: CellWidth.Narrow,
-          hyperlink: undefined
-        })
-      }
+    if ((cells[ci + 1]! & 3) === CellWidth.Narrow) {
+      cells[ci] = charPool.intern(ch)
+      cells[ci + 1] = packedStyle
+      written[idx] = 1
+    } else {
+      writeAsciiCellFallback(screen, ch, offsetX, y, emptyStyleId)
     }
-
-    offsetX++
   }
 
-  const startX = Math.max(0, x)
-  const endX = Math.min(offsetX, w)
-
-  if (startX < endX) {
-    expandRowDamage(screen, startX, endX, y)
-  }
+  expandRowDamage(screen, startX, endX, y)
 
   return endOffset
 }
@@ -786,7 +786,7 @@ function writeLineToScreen(
   stylePool: StylePool,
   charCache: Map<string, ClusteredChar[]>
 ): number {
-  if (line.length > 0 && Number.isInteger(x) && Number.isInteger(y) && isSimplePrintableAscii(line)) {
+  if (canWriteAsciiLine(line, x, y)) {
     return writeAsciiLineToScreen(screen, line, x, y, stylePool)
   }
 

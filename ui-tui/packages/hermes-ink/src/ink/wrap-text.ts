@@ -114,6 +114,51 @@ function wrapAsciiWord(rows: string[], word: string, columns: number): void {
   }
 }
 
+function appendAsciiSpace(rows: string[], columns: number): number {
+  let rowLength = rows[rows.length - 1]!.length
+
+  if (rowLength >= columns) {
+    rows.push('')
+    rowLength = 0
+  }
+
+  rows[rows.length - 1] += ' '
+
+  return rowLength + 1
+}
+
+function appendOversizedAsciiWord(rows: string[], word: string, rowLength: number, columns: number): void {
+  const remaining = columns - rowLength
+  const breaksThisLine = 1 + Math.floor((word.length - remaining - 1) / columns)
+  const breaksNextLine = Math.floor((word.length - 1) / columns)
+
+  if (breaksNextLine < breaksThisLine) {
+    rows.push('')
+  }
+
+  wrapAsciiWord(rows, word, columns)
+}
+
+function appendAsciiWord(rows: string[], word: string, rowLength: number, columns: number, wordWrap: boolean): void {
+  if (word.length > columns) {
+    appendOversizedAsciiWord(rows, word, rowLength, columns)
+
+    return
+  }
+
+  if (rowLength + word.length > columns && rowLength > 0 && word.length > 0) {
+    if (!wordWrap && rowLength < columns) {
+      wrapAsciiWord(rows, word, columns)
+
+      return
+    }
+
+    rows.push('')
+  }
+
+  rows[rows.length - 1] += word
+}
+
 function wrapAsciiLine(line: string, columns: number, wordWrap: boolean): string[] {
   if (line.length <= columns) {
     return [line]
@@ -123,44 +168,8 @@ function wrapAsciiLine(line: string, columns: number, wordWrap: boolean): string
   const rows: string[] = ['']
 
   for (let i = 0; i < words.length; i++) {
-    const word = words[i]!
-    let rowLength = rows[rows.length - 1]!.length
-
-    if (i !== 0) {
-      if (rowLength >= columns) {
-        rows.push('')
-        rowLength = 0
-      }
-
-      rows[rows.length - 1] += ' '
-      rowLength++
-    }
-
-    if (word.length > columns) {
-      const remaining = columns - rowLength
-      const breaksThisLine = 1 + Math.floor((word.length - remaining - 1) / columns)
-      const breaksNextLine = Math.floor((word.length - 1) / columns)
-
-      if (breaksNextLine < breaksThisLine) {
-        rows.push('')
-      }
-
-      wrapAsciiWord(rows, word, columns)
-
-      continue
-    }
-
-    if (rowLength + word.length > columns && rowLength > 0 && word.length > 0) {
-      if (!wordWrap && rowLength < columns) {
-        wrapAsciiWord(rows, word, columns)
-
-        continue
-      }
-
-      rows.push('')
-    }
-
-    rows[rows.length - 1] += word
+    const rowLength = i === 0 ? 0 : appendAsciiSpace(rows, columns)
+    appendAsciiWord(rows, words[i]!, rowLength, columns, wordWrap)
   }
 
   return rows
@@ -207,21 +216,23 @@ function trimSoftWrapBoundaries(text: string, maxWidth: number): string {
     .join('\n')
 }
 
+function wrapPlainOrAnsi(text: string, maxWidth: number, wordWrap: boolean): string {
+  if (canWrapAscii(text, maxWidth)) {
+    return wrapAsciiText(text, maxWidth, wordWrap)
+  }
+
+  return wordWrap
+    ? wrapAnsi(text, maxWidth, { trim: false, hard: true })
+    : wrapAnsi(text, maxWidth, { trim: false, hard: true, wordWrap: false })
+}
+
 function computeWrap(text: string, maxWidth: number, wrapType: Styles['textWrap']): string {
   if (wrapType === 'wrap') {
-    if (canWrapAscii(text, maxWidth)) {
-      return wrapAsciiText(text, maxWidth, true)
-    }
-
-    return wrapAnsi(text, maxWidth, { trim: false, hard: true })
+    return wrapPlainOrAnsi(text, maxWidth, true)
   }
 
   if (wrapType === 'wrap-char') {
-    if (canWrapAscii(text, maxWidth)) {
-      return wrapAsciiText(text, maxWidth, false)
-    }
-
-    return wrapAnsi(text, maxWidth, { trim: false, hard: true, wordWrap: false })
+    return wrapPlainOrAnsi(text, maxWidth, false)
   }
 
   if (wrapType === 'wrap-trim') {
