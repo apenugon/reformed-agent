@@ -17,36 +17,25 @@ use super::{req, tg_owner};
 
 struct ReadOnlyGuard {
     path: PathBuf,
+    original: fs::Permissions,
 }
 
 impl ReadOnlyGuard {
     fn lock(path: &Path) -> Self {
-        let mut perms = fs::metadata(path).expect("db metadata").permissions();
-        perms.set_readonly(true);
-        fs::set_permissions(path, perms).expect("set db readonly");
+        let original = fs::metadata(path).expect("db metadata").permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(path, readonly).expect("set db readonly");
         Self {
             path: path.to_path_buf(),
+            original,
         }
     }
 }
 
 impl Drop for ReadOnlyGuard {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600));
-        }
-        #[cfg(not(unix))]
-        if let Ok(meta) = fs::metadata(&self.path) {
-            let mut perms = meta.permissions();
-            #[expect(
-                clippy::permissions_set_readonly_false,
-                reason = "Windows tempdir cleanup clears read-only attribute before drop"
-            )]
-            perms.set_readonly(false);
-            let _ = fs::set_permissions(&self.path, perms);
-        }
+        let _ = fs::set_permissions(&self.path, self.original.clone());
     }
 }
 
