@@ -6,20 +6,48 @@
 //! Provides a trait for persisting cron jobs and a file-based implementation
 //! that stores jobs as JSON files in `~/.hermes/cron/`.
 
-use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use rusqlite::TransactionBehavior;
+#[cfg(any(unix, test))]
 use tokio::fs;
+use tokio::sync::Mutex;
 
 use crate::job::CronJob;
 
+mod file_cache;
 mod read_only;
 mod sqlite_hardening;
 
+use file_cache::{
+    delete_job_sync, next_store_id, refresh_cache_sync, run_blocking_io, save_job_sync,
+    save_jobs_sync, JobCache, ParseMeter, RefreshSync, SCHEDULER_DIR,
+};
 pub use read_only::{read_jobs, JobFiles};
+
+/// Opaque cache synchronization token returned by [`JobPersistence::sync_jobs`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncToken {
+    pub(crate) store_id: u64,
+    pub(crate) epoch: u64,
+}
+
+/// Result of synchronizing a caller's cached job map with durable storage.
+#[derive(Debug)]
+pub enum JobSyncOutcome {
+    /// The caller's map already matches the latest persisted jobs.
+    Unchanged,
+    /// Storage changed (or incremental sync is unsupported); replace the
+    /// caller's map with `jobs` and retain `token` for the next sync.
+    Reloaded {
+        jobs: Vec<CronJob>,
+        token: Option<SyncToken>,
+    },
+}
 
 // ---------------------------------------------------------------------------
 // JobPersistence trait
@@ -39,6 +67,21 @@ pub trait JobPersistence: Send + Sync {
 
     /// Load all persisted jobs.
     async fn load_jobs(&self) -> Result<Vec<CronJob>, CronPersistenceError>;
+
+    /// Synchronize a caller's in-memory job snapshot with durable storage.
+    ///
+    /// Implementations that cache parsed job records may validate disk state
+    /// without re-reading unchanged files and return [`JobSyncOutcome::Unchanged`]
+    /// when `known_token` already matches the current state.
+    async fn sync_jobs(
+        &self,
+        _known_token: Option<SyncToken>,
+    ) -> Result<JobSyncOutcome, CronPersistenceError> {
+        Ok(JobSyncOutcome::Reloaded {
+            jobs: self.load_jobs().await?,
+            token: None,
+        })
+    }
 
     /// Save or update a single job.
     async fn save_job(&self, job: &CronJob) -> Result<(), CronPersistenceError>;
@@ -88,6 +131,9 @@ impl From<rusqlite::Error> for CronPersistenceError {
 #[derive(Debug, Clone)]
 pub struct FileJobPersistence {
     data_dir: PathBuf,
+    store_id: u64,
+    cache: Arc<Mutex<Option<JobCache>>>,
+    parse_meter: ParseMeter,
 }
 
 impl FileJobPersistence {
@@ -98,14 +144,17 @@ impl FileJobPersistence {
     /// - Linux: `~/.local/share/hermes/cron/`
     /// - Windows: `C:\Users\{User}\AppData\Roaming\hermes\cron\`
     pub fn new() -> Self {
-        Self {
-            data_dir: default_data_dir(),
-        }
+        Self::with_dir(default_data_dir())
     }
 
     /// Create a file persistence instance with a custom data directory.
     pub fn with_dir(data_dir: PathBuf) -> Self {
-        Self { data_dir }
+        Self {
+            data_dir,
+            store_id: next_store_id(),
+            cache: Arc::new(Mutex::new(None)),
+            parse_meter: ParseMeter::new(),
+        }
     }
 
     /// Return the data directory path.
@@ -113,32 +162,30 @@ impl FileJobPersistence {
         &self.data_dir
     }
 
-    /// Ensure the data directory exists.
-    async fn ensure_dir(&self) -> Result<(), std::io::Error> {
-        fs::create_dir_all(&self.data_dir).await?;
-        secure_dir(&self.data_dir).await
-    }
-
     /// Return the file path for a given job ID.
+    #[cfg(all(unix, test))]
     fn job_path(&self, id: &str) -> PathBuf {
         self.data_dir.join(format!("{}.json", id))
     }
 
-    /// Atomically write a job file by writing to a temporary file and renaming.
-    ///
-    /// A symlinked job file keeps its link: the temporary file is staged
-    /// beside the link's target and renamed over the target.
-    async fn atomic_write_job(&self, id: &str, contents: &str) -> Result<(), std::io::Error> {
-        let dst = hermes_config::resolve_symlink_target(&self.job_path(id));
-        // A dangling link can name a folder that does not exist yet.
-        let parent = dst.parent().unwrap_or(&self.data_dir);
-        fs::create_dir_all(parent).await?;
-        let tmp = dst.with_file_name(format!(".{}.{}.tmp", id, uuid::Uuid::new_v4()));
-        fs::write(&tmp, contents).await?;
-        secure_file(&tmp).await?;
-        fs::rename(&tmp, &dst).await?;
-        secure_file(&dst).await?;
-        Ok(())
+    #[cfg(test)]
+    pub(crate) fn parsed_file_count(&self) -> u64 {
+        self.parse_meter.count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_parsed_file_count(&self) {
+        self.parse_meter.reset();
+    }
+
+    async fn run_refresh(
+        &self,
+        guard: &mut Option<JobCache>,
+    ) -> Result<RefreshSync, CronPersistenceError> {
+        let existing = guard.take();
+        let data_dir = self.data_dir.clone();
+        let meter = self.parse_meter.clone();
+        run_blocking_io(move || refresh_cache_sync(&data_dir, existing, &meter)).await
     }
 }
 
@@ -160,33 +207,58 @@ fn owner_only_permissions(kind: OwnerOnlyKind) -> std::fs::Permissions {
 }
 
 #[cfg(unix)]
-async fn secure_owner_only(
-    path: &std::path::Path,
-    kind: OwnerOnlyKind,
-) -> Result<(), std::io::Error> {
+fn secure_owner_only_sync(path: &Path, kind: OwnerOnlyKind) -> io::Result<()> {
+    if path.try_exists().unwrap_or(false) {
+        std::fs::set_permissions(path, owner_only_permissions(kind))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn secure_dir_sync(path: &Path) -> io::Result<()> {
+    secure_owner_only_sync(path, OwnerOnlyKind::Dir)
+}
+
+#[cfg(not(unix))]
+fn secure_dir_sync(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn secure_file_sync(path: &Path) -> io::Result<()> {
+    secure_owner_only_sync(path, OwnerOnlyKind::File)
+}
+
+#[cfg(not(unix))]
+fn secure_file_sync(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(all(unix, test))]
+async fn secure_owner_only(path: &Path, kind: OwnerOnlyKind) -> io::Result<()> {
     if fs::try_exists(path).await.unwrap_or(false) {
         fs::set_permissions(path, owner_only_permissions(kind)).await?;
     }
     Ok(())
 }
 
-#[cfg(unix)]
-async fn secure_dir(path: &std::path::Path) -> Result<(), std::io::Error> {
+#[cfg(all(unix, test))]
+async fn secure_dir(path: &Path) -> io::Result<()> {
     secure_owner_only(path, OwnerOnlyKind::Dir).await
 }
 
-#[cfg(not(unix))]
-async fn secure_dir(_path: &std::path::Path) -> Result<(), std::io::Error> {
+#[cfg(all(not(unix), test))]
+async fn secure_dir(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-async fn secure_file(path: &std::path::Path) -> Result<(), std::io::Error> {
+#[cfg(all(unix, test))]
+async fn secure_file(path: &Path) -> io::Result<()> {
     secure_owner_only(path, OwnerOnlyKind::File).await
 }
 
-#[cfg(not(unix))]
-async fn secure_file(_path: &std::path::Path) -> Result<(), std::io::Error> {
+#[cfg(all(not(unix), test))]
+async fn secure_file(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
@@ -199,78 +271,80 @@ impl Default for FileJobPersistence {
 #[async_trait]
 impl JobPersistence for FileJobPersistence {
     fn coordination_dir(&self) -> Option<PathBuf> {
-        Some(self.data_dir.join(".scheduler"))
+        Some(self.data_dir.join(SCHEDULER_DIR))
     }
 
     async fn save_jobs(&self, jobs: &[CronJob]) -> Result<(), CronPersistenceError> {
-        self.ensure_dir().await?;
-
-        // Bulk save is treated as a replace operation:
-        // 1) atomically write each desired job
-        // 2) remove stale JSON files no longer present in `jobs`
         for job in jobs {
             check_job_name(&job.id)?;
         }
-        let mut keep_ids = HashSet::new();
+        let mut serialized = Vec::with_capacity(jobs.len());
         for job in jobs {
-            let contents = serde_json::to_string_pretty(job)?;
-            self.atomic_write_job(&job.id, &contents).await?;
-            keep_ids.insert(job.id.clone());
+            serialized.push((job.id.clone(), serde_json::to_string_pretty(job)?));
         }
-
-        let mut entries = fs::read_dir(&self.data_dir).await?;
-        while let Some(entry) = entries.next_entry().await? {
-            let path = entry.path();
-            if path.extension() != Some(OsStr::new("json")) {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if !stem.eq_ignore_ascii_case("suggestions") && !keep_ids.contains(stem) {
-                fs::remove_file(path).await?;
-            }
-        }
-        Ok(())
+        let mut guard = self.cache.lock().await;
+        *guard = None;
+        let data_dir = self.data_dir.clone();
+        run_blocking_io(move || save_jobs_sync(&data_dir, &serialized)).await
     }
 
     async fn load_jobs(&self) -> Result<Vec<CronJob>, CronPersistenceError> {
-        self.ensure_dir().await?;
-        let mut jobs = Vec::new();
-
-        let mut entries = fs::read_dir(&self.data_dir).await?;
-        while let Some(entry) = entries.next_entry().await? {
-            let path = entry.path();
-            if is_job_file(&path) {
-                let contents = fs::read_to_string(&path).await?;
-                let job = serde_json::from_str::<CronJob>(&contents).map_err(|e| {
-                    CronPersistenceError::Corrupted(format!(
-                        "failed to parse job file {}: {}",
-                        path.display(),
-                        e
-                    ))
-                })?;
-                jobs.push(job);
+        let mut guard = self.cache.lock().await;
+        match self.run_refresh(&mut guard).await? {
+            RefreshSync::Cached(cache) => {
+                let jobs = cache.clone_jobs();
+                *guard = Some(cache);
+                Ok(jobs)
             }
+            RefreshSync::Uncached(jobs) => Ok(jobs),
         }
+    }
 
-        Ok(jobs)
+    async fn sync_jobs(
+        &self,
+        known_token: Option<SyncToken>,
+    ) -> Result<JobSyncOutcome, CronPersistenceError> {
+        let mut guard = self.cache.lock().await;
+        match self.run_refresh(&mut guard).await? {
+            RefreshSync::Cached(cache) => {
+                let token = SyncToken {
+                    store_id: self.store_id,
+                    epoch: cache.epoch(),
+                };
+                let outcome = if known_token == Some(token) {
+                    JobSyncOutcome::Unchanged
+                } else {
+                    JobSyncOutcome::Reloaded {
+                        jobs: cache.clone_jobs(),
+                        token: Some(token),
+                    }
+                };
+                *guard = Some(cache);
+                Ok(outcome)
+            }
+            RefreshSync::Uncached(jobs) => Ok(JobSyncOutcome::Reloaded { jobs, token: None }),
+        }
     }
 
     async fn save_job(&self, job: &CronJob) -> Result<(), CronPersistenceError> {
         check_job_name(&job.id)?;
-        self.ensure_dir().await?;
         let contents = serde_json::to_string_pretty(job)?;
-        self.atomic_write_job(&job.id, &contents).await?;
+        let mut guard = self.cache.lock().await;
+        let existing = guard.take();
+        let data_dir = self.data_dir.clone();
+        let job_clone = job.clone();
+        *guard = run_blocking_io(move || save_job_sync(&data_dir, job_clone, &contents, existing))
+            .await?;
         Ok(())
     }
 
     async fn delete_job(&self, id: &str) -> Result<(), CronPersistenceError> {
         check_job_name(id)?;
-        let path = self.job_path(id);
-        if fs::try_exists(&path).await.unwrap_or(false) {
-            fs::remove_file(path).await?;
-        }
+        let mut guard = self.cache.lock().await;
+        let existing = guard.take();
+        let data_dir = self.data_dir.clone();
+        let job_id = id.to_owned();
+        *guard = run_blocking_io(move || delete_job_sync(&data_dir, &job_id, existing)).await?;
         Ok(())
     }
 }
@@ -412,5 +486,7 @@ impl JobPersistence for SqliteJobPersistence {
     }
 }
 
+#[cfg(test)]
+mod cache_tests;
 #[cfg(test)]
 mod tests;
