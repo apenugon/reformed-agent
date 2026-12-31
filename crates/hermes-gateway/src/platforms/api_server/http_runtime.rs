@@ -97,7 +97,7 @@ async fn handle_connection(
         }
         ("GET", "/v1/skills") => {
             let _category_filter = query_param(query, "category");
-            let resp = json_http_response(HTTP_OK, &skills_response_body())?;
+            let resp = skills_response_body_async().await?;
             writer.write_all(resp.as_bytes()).await?;
         }
         ("GET", "/v1/toolsets") => {
