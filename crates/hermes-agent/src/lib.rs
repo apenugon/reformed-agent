@@ -23,6 +23,7 @@ pub mod embed;
 pub mod explicit_state;
 pub mod fallback;
 pub(crate) use hermes_config::file_safety;
+pub mod gateway_build_cache;
 pub mod gemini_schema;
 pub mod handoff;
 pub mod honcho_provider;

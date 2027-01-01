@@ -179,28 +179,37 @@ fn insert_service_tier_extra_body(
     *extra_body = Some(serde_json::Value::Object(extra));
 }
 
-fn build_agent_for_gateway_context(
+fn build_gateway_provider_cached(
+    config: &hermes_config::GatewayConfig,
+    model: &str,
+) -> Arc<dyn hermes_core::LlmProvider> {
+    let (provider_name, model_name) =
+        hermes_provider_runtime::resolve_provider_and_model(config, model);
+    let runtime_provider = provider_profiles::normalize_runtime_provider_name(&provider_name);
+    let provider_config = hermes_provider_runtime::active_llm_provider_config(
+        config,
+        &provider_name,
+        &runtime_provider,
+    );
+    let input = hermes_agent::gateway_build_cache::ProviderCacheInput::new(
+        config,
+        model,
+        &provider_name,
+        &runtime_provider,
+        &model_name,
+        provider_config,
+        Some(&provider_oauth_token_from_auth_state),
+    );
+    hermes_agent::gateway_build_cache::get_or_build_provider(&input, || {
+        build_provider(config, model)
+    })
+}
+
+fn apply_gateway_context_overrides(
+    agent_config: &mut hermes_agent::AgentConfig,
     config: &hermes_config::GatewayConfig,
     ctx: &GatewayRuntimeContext,
-    agent_tools: Arc<hermes_agent::agent_loop::ToolRegistry>,
-) -> AgentLoop {
-    let config = &*config_for_home(config, ctx.home.as_deref());
-    let effective_model = resolve_model_for_gateway(
-        config,
-        config
-            .model
-            .as_deref()
-            .unwrap_or(hermes_provider_runtime::DEFAULT_GATEWAY_MODEL),
-        ctx,
-    );
-    let effective_model = select_startup_model_with_fallback_and_auth_resolver(
-        config,
-        &effective_model,
-        Some(&provider_oauth_token_from_auth_state),
-    )
-    .selected_model;
-    let provider = build_provider(config, &effective_model);
-    let mut agent_config = build_agent_config(config, &effective_model);
+) {
     agent_config.skip_context_references = true;
     if let Some(personality) = ctx.personality.clone() {
         agent_config.personality = Some(personality);
@@ -224,12 +233,41 @@ fn build_agent_for_gateway_context(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     if let (Some(h), Some(conversation)) = (home, ctx.stored_session().1) {
-        let _ = AgentLoop::hydrate_chat_system_prompt(
-            &mut agent_config,
+        hermes_agent::gateway_build_cache::hydrate_chat_system_prompt_cached(
+            agent_config,
             Path::new(h),
-            Some(conversation),
+            conversation,
         );
     }
+}
+
+fn build_agent_for_gateway_context(
+    config: &hermes_config::GatewayConfig,
+    ctx: &GatewayRuntimeContext,
+    agent_tools: Arc<hermes_agent::agent_loop::ToolRegistry>,
+) -> AgentLoop {
+    let config = &*config_for_home(config, ctx.home.as_deref());
+    let effective_model = resolve_model_for_gateway(
+        config,
+        config
+            .model
+            .as_deref()
+            .unwrap_or(hermes_provider_runtime::DEFAULT_GATEWAY_MODEL),
+        ctx,
+    );
+    let effective_model = select_startup_model_with_fallback_and_auth_resolver(
+        config,
+        &effective_model,
+        Some(&provider_oauth_token_from_auth_state),
+    )
+    .selected_model;
+    let provider = build_gateway_provider_cached(config, &effective_model);
+    let mut agent_config = hermes_agent::gateway_build_cache::get_or_build_agent_config_template(
+        config,
+        &effective_model,
+        || build_agent_config(config, &effective_model),
+    );
+    apply_gateway_context_overrides(&mut agent_config, config, ctx);
     let agent =
         hermes_agent::attach_discovered_memory(AgentLoop::new(agent_config, agent_tools, provider));
     agent.set_session_spent_usd(ctx.session_spent_usd());
@@ -1374,6 +1412,10 @@ fn missing_gateway_adapter_feature(platform: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+#[path = "gateway_access_cache_tests.rs"]
+mod gateway_access_cache_tests;
 
 #[cfg(all(test, any(coverage, feature = "coverage-gen")))]
 #[path = "gateway_access_coverage_gen.rs"]

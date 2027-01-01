@@ -1033,13 +1033,85 @@ fn parse_provider_api_mode(value: &str) -> Option<ApiMode> {
     }
 }
 
+fn trimmed_non_empty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn build_runtime_providers(
+    config: &GatewayConfig,
+) -> HashMap<String, hermes_agent::agent_loop::RuntimeProviderConfig> {
+    config
+        .llm_providers
+        .iter()
+        .map(|(name, cfg)| {
+            (
+                name.clone(),
+                hermes_agent::agent_loop::RuntimeProviderConfig {
+                    api_key: cfg.api_key.clone(),
+                    api_key_env: cfg.api_key_env.clone(),
+                    api_key_env_source: cfg.api_key_env_source.clone(),
+                    base_url: cfg.base_url.clone(),
+                    request_timeout_seconds: cfg.request_timeout_seconds,
+                    api_mode: cfg.api_mode.as_deref().and_then(parse_provider_api_mode),
+                    command: cfg.command.clone(),
+                    args: cfg.args.clone(),
+                    oauth_token_url: cfg.oauth_token_url.clone(),
+                    oauth_client_id: cfg.oauth_client_id.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
+fn build_smart_model_routing(
+    config: &GatewayConfig,
+) -> hermes_agent::agent_loop::SmartModelRoutingConfig {
+    hermes_agent::agent_loop::SmartModelRoutingConfig {
+        enabled: config.smart_model_routing.enabled,
+        max_simple_chars: config.smart_model_routing.max_simple_chars,
+        max_simple_words: config.smart_model_routing.max_simple_words,
+        cheap_model: config.smart_model_routing.cheap_model.as_ref().map(|m| {
+            hermes_agent::agent_loop::CheapModelRouteConfig {
+                provider: m.provider.clone(),
+                model: m.model.clone(),
+                base_url: m.base_url.clone(),
+                api_key_env: m.api_key_env.clone(),
+            }
+        }),
+    }
+}
+
+fn apply_agent_feature_settings(agent_config: &mut AgentConfig, config: &GatewayConfig) {
+    agent_config.delegation_max_iterations = config.delegation.max_iterations;
+    agent_config.delegation_model = trimmed_non_empty(config.delegation.model.as_deref());
+    agent_config.delegation_provider = trimmed_non_empty(config.delegation.provider.as_deref());
+    agent_config.delegation_base_url = trimmed_non_empty(config.delegation.base_url.as_deref());
+    agent_config.delegation_api_key = trimmed_non_empty(config.delegation.api_key.as_deref());
+    agent_config.memory_nudge_interval = config.agent.memory_nudge_interval;
+    agent_config.skill_creation_nudge_interval = config.agent.skill_creation_nudge_interval;
+    agent_config.background_review_enabled = config.agent.background_review_enabled;
+    agent_config.code_index_enabled = config.agent.code_index_enabled;
+    agent_config.code_index_max_files = config.agent.code_index_max_files;
+    agent_config.code_index_max_symbols = config.agent.code_index_max_symbols;
+    agent_config.lsp_context_enabled = config.agent.lsp_context_enabled;
+    agent_config.lsp_context_max_chars = config.agent.lsp_context_max_chars;
+    agent_config.preflight_context_compress = config.agent.preflight_context_compress;
+    agent_config.prompt_profile = config.prompt.profile;
+    agent_config.harness_profile = config.harness.profile;
+    agent_config.turn_resource_meter = config.display.turn_resource_meter;
+    agent_config.prompt_caching = config.prompt_caching;
+}
+
 pub fn build_agent_config(config: &GatewayConfig, model: &str) -> AgentConfig {
     let provider_from_model = model.split_once(':').map(|(p, _)| p.to_string());
     let skip_context_files_env = std::env::var("HERMES_SKIP_CONTEXT_FILES")
         .ok()
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false);
-    AgentConfig {
+    let mut agent_config = AgentConfig {
         max_turns: config.max_turns,
         budget: config.budget.clone(),
         model: model.to_string(),
@@ -1053,91 +1125,19 @@ pub fn build_agent_config(config: &GatewayConfig, model: &str) -> AgentConfig {
             .agent
             .max_session_cost_usd
             .filter(|cap| cap.is_finite() && *cap > 0.0),
-        delegation_max_iterations: config.delegation.max_iterations,
-        delegation_model: config
-            .delegation
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string),
-        delegation_provider: config
-            .delegation
-            .provider
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string),
-        delegation_base_url: config
-            .delegation
-            .base_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string),
-        delegation_api_key: config
-            .delegation
-            .api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string),
         skip_context_files: config.agent.skip_context_files || skip_context_files_env,
         platform: Some("http".to_string()),
         skills_index_desc_limit: config.skills.index_desc_limit,
         pass_session_id: true,
-        runtime_providers: config
-            .llm_providers
-            .iter()
-            .map(|(name, cfg)| {
-                (
-                    name.clone(),
-                    hermes_agent::agent_loop::RuntimeProviderConfig {
-                        api_key: cfg.api_key.clone(),
-                        api_key_env: cfg.api_key_env.clone(),
-                        api_key_env_source: cfg.api_key_env_source.clone(),
-                        base_url: cfg.base_url.clone(),
-                        request_timeout_seconds: cfg.request_timeout_seconds,
-                        api_mode: cfg.api_mode.as_deref().and_then(parse_provider_api_mode),
-                        command: cfg.command.clone(),
-                        args: cfg.args.clone(),
-                        oauth_token_url: cfg.oauth_token_url.clone(),
-                        oauth_client_id: cfg.oauth_client_id.clone(),
-                    },
-                )
-            })
-            .collect(),
-        prefill_messages: hermes_config::load_prefill_messages(config),
-        smart_model_routing: hermes_agent::agent_loop::SmartModelRoutingConfig {
-            enabled: config.smart_model_routing.enabled,
-            max_simple_chars: config.smart_model_routing.max_simple_chars,
-            max_simple_words: config.smart_model_routing.max_simple_words,
-            cheap_model: config.smart_model_routing.cheap_model.as_ref().map(|m| {
-                hermes_agent::agent_loop::CheapModelRouteConfig {
-                    provider: m.provider.clone(),
-                    model: m.model.clone(),
-                    base_url: m.base_url.clone(),
-                    api_key_env: m.api_key_env.clone(),
-                }
-            }),
-        },
-        memory_nudge_interval: config.agent.memory_nudge_interval,
-        skill_creation_nudge_interval: config.agent.skill_creation_nudge_interval,
-        background_review_enabled: config.agent.background_review_enabled,
-        code_index_enabled: config.agent.code_index_enabled,
-        code_index_max_files: config.agent.code_index_max_files,
-        code_index_max_symbols: config.agent.code_index_max_symbols,
-        lsp_context_enabled: config.agent.lsp_context_enabled,
-        lsp_context_max_chars: config.agent.lsp_context_max_chars,
-        preflight_context_compress: config.agent.preflight_context_compress,
-        prompt_profile: config.prompt.profile,
-        harness_profile: config.harness.profile,
-        turn_resource_meter: config.display.turn_resource_meter,
-        prompt_caching: config.prompt_caching,
+        runtime_providers: build_runtime_providers(config),
+        prefill_messages: hermes_agent::gateway_build_cache::load_prefill_messages_cached(config),
+        smart_model_routing: build_smart_model_routing(config),
         cloud_escalation: CloudEscalationPolicy::from_config(config)
             .unwrap_or(CloudEscalationPolicy::Never),
         ..AgentConfig::default()
-    }
+    };
+    apply_agent_feature_settings(&mut agent_config, config);
+    agent_config
 }
 
 pub fn bridge_tool_registry(tools: &ToolRegistry) -> AgentToolRegistry {
@@ -1159,7 +1159,22 @@ pub fn bridge_tool_registry(tools: &ToolRegistry) -> AgentToolRegistry {
 }
 
 pub fn build_provider(config: &GatewayConfig, model: &str) -> Arc<dyn LlmProvider> {
-    build_runtime_provider(config, model)
+    let (provider_name, model_name) = resolve_provider_and_model(config, model);
+    let runtime_provider =
+        hermes_agent::provider_profiles::normalize_runtime_provider_name(&provider_name);
+    let provider_config = active_llm_provider_config(config, &provider_name, &runtime_provider);
+    let input = hermes_agent::gateway_build_cache::ProviderCacheInput::new(
+        config,
+        model,
+        &provider_name,
+        &runtime_provider,
+        &model_name,
+        provider_config,
+        None,
+    );
+    hermes_agent::gateway_build_cache::get_or_build_provider(&input, || {
+        build_runtime_provider(config, model)
+    })
 }
 
 fn build_agent_for_gateway_context(
@@ -1188,10 +1203,10 @@ fn build_agent_for_gateway_context(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     if let (Some(h), Some(conversation)) = (home, ctx.stored_session().1) {
-        let _ = AgentLoop::hydrate_chat_system_prompt(
+        hermes_agent::gateway_build_cache::hydrate_chat_system_prompt_cached(
             &mut agent_config,
             FsPath::new(h),
-            Some(conversation),
+            conversation,
         );
     }
     let agent = AgentLoop::new(agent_config, agent_tools, provider).with_callbacks(
@@ -1230,6 +1245,9 @@ fn finish_gateway_run(
     );
     Ok(extract_last_assistant_reply(&result.messages))
 }
+
+#[cfg(test)]
+mod gateway_build_cache_tests;
 
 #[cfg(test)]
 mod gateway_history_tests;

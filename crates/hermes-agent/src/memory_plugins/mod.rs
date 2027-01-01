@@ -15,6 +15,8 @@ pub(crate) use config_io::default_hermes_home;
 #[cfg(test)]
 pub(crate) use config_io::TEST_ENV_LOCK;
 pub mod contextlattice;
+#[cfg(test)]
+mod discovery_cache_tests;
 pub mod hindsight;
 pub mod holographic;
 pub mod honcho;
@@ -23,9 +25,276 @@ pub mod openviking;
 pub mod retaindb;
 pub mod supermemory;
 
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
+use sha2::{Digest, Sha256};
+
+use crate::gateway_build_cache::{hash_env_var, sha256_file_bytes, PathStamp};
 use crate::memory_manager::{MemoryManager, MemoryProviderPlugin};
+
+const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(5);
+const RECENT_PATH_DIR_WINDOW: Duration = Duration::from_secs(60);
+const FULL_WATCH_MAX_PATH_DIRS: usize = 8;
+
+const DISCOVERY_ENV_VARS: &[&str] = &[
+    "HERMES_MEMORY_PROVIDER_ORDER",
+    "HERMES_HOME",
+    "REFORMED_AGENT_HOME",
+    "HERMES_AGENT_ULTRA_HOME",
+    "HOME",
+    "USERPROFILE",
+    "HONCHO_API_KEY",
+    "HONCHO_BASE_URL",
+    "HERMES_HONCHO_HOST",
+    "HERMES_PROFILE",
+    "HERMES_ENABLE_CONTEXTLATTICE",
+    "CONTEXTLATTICE_ORCHESTRATOR_URL",
+    "MEMMCP_ORCHESTRATOR_URL",
+    "HINDSIGHT_API_KEY",
+    "HINDSIGHT_API_URL",
+    "HINDSIGHT_MODE",
+    "RETAINDB_API_KEY",
+    "OPENVIKING_ENDPOINT",
+    "PATH",
+    "PATHEXT",
+    "MEM0_API_KEY",
+    "MEM0_HOST",
+    "SUPERMEMORY_API_KEY",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BundledPluginKind {
+    Honcho,
+    ContextLattice,
+    Hindsight,
+    RetainDb,
+    OpenViking,
+    ByteRover,
+    Mem0,
+    Supermemory,
+    Holographic,
+}
+
+const ALL_BUNDLED_PLUGINS: [BundledPluginKind; 9] = [
+    BundledPluginKind::Honcho,
+    BundledPluginKind::ContextLattice,
+    BundledPluginKind::Hindsight,
+    BundledPluginKind::RetainDb,
+    BundledPluginKind::OpenViking,
+    BundledPluginKind::ByteRover,
+    BundledPluginKind::Mem0,
+    BundledPluginKind::Supermemory,
+    BundledPluginKind::Holographic,
+];
+
+impl BundledPluginKind {
+    fn build(self) -> Arc<dyn MemoryProviderPlugin> {
+        match self {
+            Self::Honcho => Arc::new(honcho::HonchoMemoryPlugin::new()),
+            Self::ContextLattice => Arc::new(contextlattice::ContextLatticeMemoryPlugin::new()),
+            Self::Hindsight => Arc::new(hindsight::HindsightPlugin::new()),
+            Self::RetainDb => Arc::new(retaindb::RetainDbMemoryPlugin::new()),
+            Self::OpenViking => Arc::new(openviking::OpenVikingMemoryPlugin::new()),
+            Self::ByteRover => Arc::new(byterover::ByteRoverPlugin::new()),
+            Self::Mem0 => Arc::new(mem0::Mem0MemoryPlugin::new()),
+            Self::Supermemory => Arc::new(supermemory::SupermemoryMemoryPlugin::new()),
+            Self::Holographic => Arc::new(holographic::HolographicMemoryPlugin::new()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct WatchedFile {
+    path: PathBuf,
+    stamp: PathStamp,
+    verify_content: bool,
+    content_hash: Option<[u8; 32]>,
+}
+
+impl WatchedFile {
+    fn capture_file(path: PathBuf, now: SystemTime) -> Self {
+        let stamp = PathStamp::capture(&path);
+        let content_hash = if stamp.is_racy(now) {
+            sha256_file_bytes(&path)
+        } else {
+            None
+        };
+        Self {
+            path,
+            stamp,
+            verify_content: true,
+            content_hash,
+        }
+    }
+
+    fn metadata_only(path: PathBuf, stamp: PathStamp) -> Self {
+        Self {
+            path,
+            stamp,
+            verify_content: false,
+            content_hash: None,
+        }
+    }
+
+    fn is_unverifiable_racy(&self, now: SystemTime) -> bool {
+        self.verify_content && self.stamp.is_racy(now) && self.content_hash.is_none()
+    }
+
+    fn is_fresh(&self, now: SystemTime) -> bool {
+        let current = PathStamp::capture(&self.path);
+        if current != self.stamp {
+            return false;
+        }
+        if self.verify_content && current.is_racy(now) {
+            let Some(expected) = self.content_hash else {
+                return false;
+            };
+            return sha256_file_bytes(&self.path) == Some(expected);
+        }
+        true
+    }
+}
+
+fn dir_has_brv_entry(dir: &std::path::Path) -> bool {
+    let mut candidate = dir.join("brv");
+    if candidate.exists() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let pathext = std::env::var("PATHEXT").unwrap_or_default();
+        let mut name = String::with_capacity(16);
+        for ext in pathext.split(';').map(str::trim).filter(|e| !e.is_empty()) {
+            name.clear();
+            name.push_str("brv");
+            name.push_str(ext);
+            candidate.set_file_name(&name);
+            if candidate.exists() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+struct DiscoveryCacheEntry {
+    cached_at: Instant,
+    env_digest: [u8; 32],
+    kinds: Vec<BundledPluginKind>,
+    has_byterover: bool,
+    watched_files: Vec<WatchedFile>,
+    watched_path_dirs: Vec<(PathBuf, PathStamp)>,
+}
+
+impl DiscoveryCacheEntry {
+    fn is_fresh(&self, now: Instant, wall_now: SystemTime, ttl: Duration) -> bool {
+        if now.saturating_duration_since(self.cached_at) >= ttl {
+            return false;
+        }
+        if !self
+            .watched_files
+            .iter()
+            .all(|file| file.is_fresh(wall_now))
+        {
+            return false;
+        }
+        self.watched_path_dirs.iter().all(|(dir, recorded)| {
+            let current = PathStamp::capture(dir);
+            current == *recorded
+                && (!current.is_racy(wall_now) || self.has_byterover || !dir_has_brv_entry(dir))
+        })
+    }
+}
+
+static DISCOVERY_CACHE: RwLock<Option<DiscoveryCacheEntry>> = RwLock::new(None);
+
+fn discovery_env_digest() -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for key in DISCOVERY_ENV_VARS {
+        hash_env_var(&mut hasher, key);
+    }
+    #[cfg(test)]
+    hash_env_var(&mut hasher, crate::account_files::TEST_PROFILE_HOME);
+    hasher.finalize().into()
+}
+
+fn collect_home_config_watches(out: &mut Vec<WatchedFile>, now: SystemTime) {
+    let home = config_io::default_hermes_home();
+    let home_stamp = PathStamp::capture(&home);
+    if home_stamp == PathStamp::Missing {
+        out.push(WatchedFile::metadata_only(home, home_stamp));
+        return;
+    }
+    let config_paths = [
+        home.join("honcho.json"),
+        home.join("hindsight").join("config.json"),
+        home.join("openviking.json"),
+        home.join("mem0.json"),
+        home.join("supermemory.json"),
+    ];
+    let any_present =
+        config_paths.iter().any(|path| path.exists()) || home.join("hindsight").exists();
+    if !any_present && !home_stamp.is_racy(now) {
+        out.push(WatchedFile::metadata_only(home, home_stamp));
+        return;
+    }
+    for path in config_paths {
+        out.push(WatchedFile::capture_file(path, now));
+    }
+}
+
+fn collect_account_watches(out: &mut Vec<WatchedFile>, now: SystemTime) {
+    for home in crate::account_files::homes() {
+        let stamp = PathStamp::capture(&home);
+        if stamp == PathStamp::Missing {
+            out.push(WatchedFile::metadata_only(home, stamp));
+            continue;
+        }
+        let subdirs = [".honcho", ".hermes", ".brv-cli", ".npm-global"];
+        let any_subdir = subdirs.iter().any(|dir| home.join(dir).exists());
+        if !any_subdir && !stamp.is_racy(now) {
+            out.push(WatchedFile::metadata_only(home, stamp));
+            continue;
+        }
+        for rel in [
+            ".honcho/config.json",
+            ".hermes/honcho.json",
+            ".brv-cli/bin/brv",
+            ".npm-global/bin/brv",
+        ] {
+            out.push(WatchedFile::capture_file(home.join(rel), now));
+        }
+    }
+    out.push(WatchedFile::capture_file(
+        PathBuf::from("/usr/local/bin/brv"),
+        now,
+    ));
+}
+
+fn collect_watched_path_dirs(now: SystemTime) -> Vec<(PathBuf, PathStamp)> {
+    let Some(path_os) = std::env::var_os("PATH") else {
+        return Vec::new();
+    };
+    let mut unique = Vec::new();
+    let mut seen = HashSet::new();
+    for dir in std::env::split_paths(&path_os) {
+        if !dir.as_os_str().is_empty() && seen.insert(dir.clone()) {
+            unique.push(dir);
+        }
+    }
+    let watch_all = unique.len() <= FULL_WATCH_MAX_PATH_DIRS;
+    unique
+        .into_iter()
+        .filter_map(|dir| {
+            let stamp = PathStamp::capture(&dir);
+            (watch_all || stamp.is_recently_modified(now, RECENT_PATH_DIR_WINDOW))
+                .then_some((dir, stamp))
+        })
+        .collect()
+}
 
 fn preferred_provider_order() -> Vec<String> {
     std::env::var("HERMES_MEMORY_PROVIDER_ORDER")
@@ -52,21 +321,115 @@ fn preferred_provider_order() -> Vec<String> {
         })
 }
 
-fn sort_by_preferred_order(
-    mut providers: Vec<Arc<dyn MemoryProviderPlugin>>,
-) -> Vec<Arc<dyn MemoryProviderPlugin>> {
+fn sort_discovered_by_preferred_order(
+    mut discovered: Vec<(BundledPluginKind, Arc<dyn MemoryProviderPlugin>)>,
+) -> Vec<(BundledPluginKind, Arc<dyn MemoryProviderPlugin>)> {
     let order = preferred_provider_order();
-    let mut rank = std::collections::HashMap::new();
+    let mut rank = HashMap::new();
     for (idx, name) in order.iter().enumerate() {
         rank.insert(name.as_str(), idx);
     }
-    providers.sort_by(|a, b| {
+    discovered.sort_by(|(_, a), (_, b)| {
         let a_name = a.name().to_ascii_lowercase();
         let b_name = b.name().to_ascii_lowercase();
         let ar = rank.get(a_name.as_str()).copied().unwrap_or(usize::MAX);
         let br = rank.get(b_name.as_str()).copied().unwrap_or(usize::MAX);
         ar.cmp(&br).then_with(|| a_name.cmp(&b_name))
     });
+    discovered
+}
+
+fn probe_available_providers() -> Vec<(BundledPluginKind, Arc<dyn MemoryProviderPlugin>)> {
+    let mut discovered = Vec::new();
+    for kind in ALL_BUNDLED_PLUGINS {
+        let provider = kind.build();
+        if provider.is_available() {
+            tracing::info!("Discovered memory provider: {}", provider.name());
+            discovered.push((kind, provider));
+        }
+    }
+    sort_discovered_by_preferred_order(discovered)
+}
+
+fn lookup_cached_discovery(
+    env_digest: [u8; 32],
+    now: Instant,
+    wall_now: SystemTime,
+    ttl: Duration,
+) -> Option<Vec<Arc<dyn MemoryProviderPlugin>>> {
+    let cache = DISCOVERY_CACHE
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    let entry = cache.as_ref()?;
+    if entry.env_digest != env_digest || !entry.is_fresh(now, wall_now, ttl) {
+        return None;
+    }
+    Some(
+        entry
+            .kinds
+            .iter()
+            .copied()
+            .map(BundledPluginKind::build)
+            .collect(),
+    )
+}
+
+fn store_cached_discovery(entry: DiscoveryCacheEntry, wall_now: SystemTime) {
+    if entry
+        .watched_files
+        .iter()
+        .any(|w| w.is_unverifiable_racy(wall_now))
+    {
+        return;
+    }
+    let mut cache = DISCOVERY_CACHE
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    *cache = Some(entry);
+}
+
+fn discover_available_providers_at(
+    now: Instant,
+    wall_now: SystemTime,
+    ttl: Duration,
+) -> Vec<Arc<dyn MemoryProviderPlugin>> {
+    let env_digest = discovery_env_digest();
+    if let Some(cached) = lookup_cached_discovery(env_digest, now, wall_now, ttl) {
+        return cached;
+    }
+
+    let mut watched_files = Vec::new();
+    collect_home_config_watches(&mut watched_files, wall_now);
+    collect_account_watches(&mut watched_files, wall_now);
+    let watched_path_dirs = collect_watched_path_dirs(wall_now);
+
+    let discovered = probe_available_providers();
+    let has_byterover = discovered
+        .iter()
+        .any(|(kind, _)| *kind == BundledPluginKind::ByteRover);
+    if has_byterover {
+        if let Ok(brv_path) = which::which("brv") {
+            let stamp = PathStamp::capture(&brv_path);
+            watched_files.push(WatchedFile::metadata_only(brv_path, stamp));
+        }
+    }
+    let kinds: Vec<BundledPluginKind> = discovered.iter().map(|(kind, _)| *kind).collect();
+    let providers: Vec<Arc<dyn MemoryProviderPlugin>> = discovered
+        .into_iter()
+        .map(|(_, provider)| provider)
+        .collect();
+
+    store_cached_discovery(
+        DiscoveryCacheEntry {
+            cached_at: now,
+            env_digest,
+            kinds,
+            has_byterover,
+            watched_files,
+            watched_path_dirs,
+        },
+        wall_now,
+    );
     providers
 }
 
@@ -75,26 +438,7 @@ fn sort_by_preferred_order(
 /// Checks each provider's `is_available()` without making network calls.
 /// Returns them in priority order (API-first, then CLI/local).
 pub fn discover_available_providers() -> Vec<Arc<dyn MemoryProviderPlugin>> {
-    let candidates: Vec<Arc<dyn MemoryProviderPlugin>> = vec![
-        Arc::new(honcho::HonchoMemoryPlugin::new()),
-        Arc::new(contextlattice::ContextLatticeMemoryPlugin::new()),
-        Arc::new(hindsight::HindsightPlugin::new()),
-        Arc::new(retaindb::RetainDbMemoryPlugin::new()),
-        Arc::new(openviking::OpenVikingMemoryPlugin::new()),
-        Arc::new(byterover::ByteRoverPlugin::new()),
-        Arc::new(mem0::Mem0MemoryPlugin::new()),
-        Arc::new(supermemory::SupermemoryMemoryPlugin::new()),
-        Arc::new(holographic::HolographicMemoryPlugin::new()),
-    ];
-    let mut providers: Vec<Arc<dyn MemoryProviderPlugin>> = Vec::new();
-    for provider in candidates {
-        if provider.is_available() {
-            tracing::info!("Discovered memory provider: {}", provider.name());
-            providers.push(provider);
-        }
-    }
-
-    sort_by_preferred_order(providers)
+    discover_available_providers_at(Instant::now(), SystemTime::now(), DISCOVERY_CACHE_TTL)
 }
 
 /// Auto-register the first available external memory provider into the
