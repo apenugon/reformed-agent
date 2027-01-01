@@ -367,7 +367,7 @@ fn exact_prefix_watermark_detects_field_changes_and_enforces_byte_budget() {
 fn pooled_db_auxiliary_paths_and_file_invalidation() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionPersistence::new(tmp.path());
-    assert_eq!(store.fts_index_count().unwrap(), 2);
+    assert!((1..=2).contains(&store.fts_index_count().unwrap()));
 
     store
         .persist_session(

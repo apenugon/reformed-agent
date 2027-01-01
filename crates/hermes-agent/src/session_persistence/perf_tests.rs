@@ -361,7 +361,9 @@ fn pooled_connection_handles_poison_eviction_and_windows_tempdir_cleanup() {
     }));
     assert!(store.pool.is_poisoned());
     assert_eq!(store.load_session("s1").unwrap().len(), 1);
+    assert!(!store.pool.is_poisoned());
     assert!(store.has_session("s1").unwrap());
+    assert!(store.lock_pool().is_some());
 
     // Overwriting the database with non-SQLite bytes must evict the cached handle cleanly
     // across both with_ensured_db and with_existing_conn paths.
@@ -379,7 +381,7 @@ fn pooled_connection_handles_poison_eviction_and_windows_tempdir_cleanup() {
         .unwrap();
     assert_eq!(store.load_session("recreated").unwrap().len(), 1);
 
-    // Non-database error via with_existing_conn triggers should_evict_result and clears pool.
+    // Non-database error via with_existing_conn drops the pooled connection.
     let bad_dir = tempfile::tempdir().unwrap();
     let bad_store = SessionPersistence::new(bad_dir.path());
     bad_store

@@ -993,6 +993,63 @@ impl SessionPersistence {
         Ok(())
     }
 
+    fn try_append_with_watermark(
+        conn: &rusqlite::Connection,
+        session_id: &str,
+        messages: &[Message],
+        wm: &PrefixWatermark,
+    ) -> Result<Option<WatermarkUpdate>, AgentError> {
+        let prefix_len = wm.messages.len();
+        if messages.len() < prefix_len
+            || !wm
+                .messages
+                .iter()
+                .zip(messages.iter())
+                .all(|(expected, msg)| expected.matches(msg))
+        {
+            return Ok(None);
+        }
+        let (db_count, db_max_id): (i64, i64) = {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT COUNT(*), COALESCE(MAX(id), 0)
+                     FROM messages
+                     WHERE session_id = ?1 AND active = 1",
+                )
+                .map_err(Self::sql_io_err("Failed to sync session messages"))?;
+            stmt.query_row(rusqlite::params![session_id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .map_err(Self::sql_io_err("Failed to sync session messages"))?
+        };
+        if db_count != prefix_len as i64 || db_max_id != wm.max_id {
+            return Ok(None);
+        }
+        if messages.len() == prefix_len {
+            return Ok(Some(WatermarkUpdate::Unchanged));
+        }
+        let tail = &messages[prefix_len..];
+        let now = hermes_core::time::now_rfc3339();
+        let last_id = Self::insert_messages_returning_last_id(
+            conn,
+            session_id,
+            tail.iter().map(|msg| (msg, now.as_str())),
+        )?;
+        let added_bytes = tail
+            .iter()
+            .map(PersistedMessage::message_approx_bytes)
+            .fold(0usize, usize::saturating_add);
+        if wm.approx_bytes.saturating_add(added_bytes) > MAX_WATERMARK_BYTES {
+            return Ok(Some(WatermarkUpdate::Remove));
+        }
+        let added = tail.iter().map(PersistedMessage::from_message).collect();
+        Ok(Some(WatermarkUpdate::Append {
+            added,
+            added_bytes,
+            max_id: last_id.unwrap_or(wm.max_id),
+        }))
+    }
+
     /// Incrementally sync active session messages using an exact in-memory prefix
     /// cache when available, falling back to full SQLite prefix comparison on
     /// any divergence, truncation, or DB state mismatch.
@@ -1003,59 +1060,15 @@ impl SessionPersistence {
         existing_watermark: Option<&PrefixWatermark>,
     ) -> Result<WatermarkUpdate, AgentError> {
         if let Some(wm) = existing_watermark {
-            let prefix_len = wm.messages.len();
-            if messages.len() >= prefix_len
-                && wm
-                    .messages
-                    .iter()
-                    .zip(messages.iter())
-                    .all(|(expected, msg)| expected.matches(msg))
-            {
-                let (db_count, db_max_id): (i64, i64) = {
-                    let mut stmt = conn
-                        .prepare_cached(
-                            "SELECT COUNT(*), COALESCE(MAX(id), 0)
-                             FROM messages
-                             WHERE session_id = ?1 AND active = 1",
-                        )
-                        .map_err(Self::sql_io_err("Failed to sync session messages"))?;
-                    stmt.query_row(rusqlite::params![session_id], |row| {
-                        Ok((row.get(0)?, row.get(1)?))
-                    })
-                    .map_err(|e| AgentError::Io(format!("Failed to sync session messages: {e}")))?
-                };
-                if db_count == prefix_len as i64 && db_max_id == wm.max_id {
-                    if messages.len() == prefix_len {
-                        return Ok(WatermarkUpdate::Unchanged);
-                    }
-                    let tail = &messages[prefix_len..];
-                    let now = hermes_core::time::now_rfc3339();
-                    let last_id = Self::insert_messages_returning_last_id(
-                        conn,
-                        session_id,
-                        tail.iter().map(|msg| (msg, now.as_str())),
-                    )?;
-                    let added_bytes: usize = tail
-                        .iter()
-                        .map(PersistedMessage::message_approx_bytes)
-                        .sum();
-                    if wm.approx_bytes.saturating_add(added_bytes) > MAX_WATERMARK_BYTES {
-                        return Ok(WatermarkUpdate::Remove);
-                    }
-                    let added = tail.iter().map(PersistedMessage::from_message).collect();
-                    return Ok(WatermarkUpdate::Append {
-                        added,
-                        added_bytes,
-                        max_id: last_id.unwrap_or(wm.max_id),
-                    });
-                }
+            if let Some(update) = Self::try_append_with_watermark(conn, session_id, messages, wm)? {
+                return Ok(update);
             }
         }
 
         // Replace only the diverged active tail while preserving inactive rewind audit rows.
         let (matched, last_matched_id) =
             Self::trim_diverged_active_messages_with_last_id(conn, session_id, messages)
-                .map_err(|e| AgentError::Io(format!("Failed to sync session messages: {e}")))?;
+                .map_err(Self::sql_io_err("Failed to sync session messages"))?;
         let max_id = if matched < messages.len() {
             let now = hermes_core::time::now_rfc3339();
             Self::insert_messages_returning_last_id(

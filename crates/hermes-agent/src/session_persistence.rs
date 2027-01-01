@@ -936,6 +936,7 @@ impl SessionPersistence {
             Err(poisoned) => {
                 let mut guard = poisoned.into_inner();
                 *guard = None;
+                self.pool.clear_poison();
                 guard
             }
         }
