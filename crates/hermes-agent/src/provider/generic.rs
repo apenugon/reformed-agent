@@ -20,7 +20,7 @@ pub struct GenericProvider {
     transport_policy: HttpTransportPolicy,
     direct_endpoint: bool,
     completion_response_limit: Option<usize>,
-    /// Last time we rebuilt the client transport.
+    /// Last time the client transport was rebuilt or observed a live response.
     client_refreshed_at: Arc<Mutex<Instant>>,
     /// Cooldown preventing immediate reconnect-retry amplification across outer retries.
     last_reconnect_retry_at: Arc<Mutex<Option<Instant>>>,
@@ -267,24 +267,26 @@ impl GenericProvider {
         )
     }
 
+    fn touch_client_activity(&self) {
+        *hermes_core::sync::MutexExt::lock_or_recover(self.client_refreshed_at.as_ref()) =
+            Instant::now();
+    }
+
     fn refresh_client(&self, reason: &str) {
         tracing::warn!("rebuilding primary HTTP client: {}", reason);
         if let (Ok(client), Ok(mut cached)) = (self.build_client(), self.client.lock()) {
             *cached = Some(client);
         }
-        if let Ok(mut t) = self.client_refreshed_at.lock() {
-            *t = Instant::now();
-        }
+        self.touch_client_activity();
     }
 
     async fn maybe_refresh_stale_client(&self, probe_url: &str) {
         const STALE_CLIENT_REFRESH_SECS: u64 = 300;
         let stale_after = Duration::from_secs(STALE_CLIENT_REFRESH_SECS);
-        let should_refresh = self
-            .client_refreshed_at
-            .lock()
-            .map(|t| t.elapsed() >= stale_after)
-            .unwrap_or(false);
+        let should_refresh =
+            hermes_core::sync::MutexExt::lock_or_recover(self.client_refreshed_at.as_ref())
+                .elapsed()
+                >= stale_after;
         if !should_refresh {
             return;
         }
@@ -295,16 +297,12 @@ impl GenericProvider {
             .send()
             .await
         {
-            Ok(_) => {
-                if let Ok(mut t) = self.client_refreshed_at.lock() {
-                    *t = Instant::now();
-                }
-            }
+            Ok(_) => self.touch_client_activity(),
             Err(e) => {
                 if Self::is_connection_recoverable(&e) {
                     self.refresh_client(&format!("stale connection probe failed: {e}"));
-                } else if let Ok(mut t) = self.client_refreshed_at.lock() {
-                    *t = Instant::now();
+                } else {
+                    self.touch_client_activity();
                 }
             }
         }
@@ -777,6 +775,7 @@ impl GenericProvider {
             .await
         {
             Ok(resp) => {
+                self.touch_client_activity();
                 if resp.status().is_success() {
                     clear_reconnect_retry_cooldown(&self.last_reconnect_retry_at);
                 }
@@ -1147,6 +1146,8 @@ impl LlmProvider for GenericProvider {
 }
 
 mod generic_sse;
+#[cfg(test)]
+mod stale_probe_tests;
 mod tool_schema_cache;
 #[cfg(test)]
 mod tool_schema_cache_tests;

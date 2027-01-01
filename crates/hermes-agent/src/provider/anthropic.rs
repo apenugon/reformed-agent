@@ -194,7 +194,7 @@ pub struct AnthropicProvider {
     client: Arc<Mutex<Client>>,
     /// Optional total request timeout applied to newly-built clients.
     request_timeout: Option<Duration>,
-    /// Last time we rebuilt the client transport.
+    /// Last time the client transport was rebuilt or observed a live response.
     client_refreshed_at: Arc<Mutex<Instant>>,
     /// Cooldown preventing immediate reconnect-retry amplification across outer retries.
     last_reconnect_retry_at: Arc<Mutex<Option<Instant>>>,
@@ -350,6 +350,11 @@ impl AnthropicProvider {
             .clone()
     }
 
+    fn touch_client_activity(&self) {
+        *hermes_core::sync::MutexExt::lock_or_recover(self.client_refreshed_at.as_ref()) =
+            Instant::now();
+    }
+
     fn refresh_client(&self, reason: &str) {
         tracing::warn!("rebuilding anthropic HTTP client: {}", reason);
         if let (Ok(new_client), Ok(mut c)) = (
@@ -358,19 +363,16 @@ impl AnthropicProvider {
         ) {
             *c = new_client;
         }
-        if let Ok(mut t) = self.client_refreshed_at.lock() {
-            *t = Instant::now();
-        }
+        self.touch_client_activity();
     }
 
     async fn maybe_refresh_stale_client(&self, probe_url: &str) {
         const STALE_CLIENT_REFRESH_SECS: u64 = 300;
         let stale_after = Duration::from_secs(STALE_CLIENT_REFRESH_SECS);
-        let should_refresh = self
-            .client_refreshed_at
-            .lock()
-            .map(|t| t.elapsed() >= stale_after)
-            .unwrap_or(false);
+        let should_refresh =
+            hermes_core::sync::MutexExt::lock_or_recover(self.client_refreshed_at.as_ref())
+                .elapsed()
+                >= stale_after;
         if !should_refresh {
             return;
         }
@@ -381,16 +383,12 @@ impl AnthropicProvider {
             .send()
             .await
         {
-            Ok(_) => {
-                if let Ok(mut t) = self.client_refreshed_at.lock() {
-                    *t = Instant::now();
-                }
-            }
+            Ok(_) => self.touch_client_activity(),
             Err(e) => {
                 if GenericProvider::is_connection_recoverable(&e) {
                     self.refresh_client(&format!("stale connection probe failed: {e}"));
-                } else if let Ok(mut t) = self.client_refreshed_at.lock() {
-                    *t = Instant::now();
+                } else {
+                    self.touch_client_activity();
                 }
             }
         }
@@ -504,6 +502,7 @@ impl AnthropicProvider {
             .await;
         match first {
             Ok(resp) => {
+                self.touch_client_activity();
                 if resp.status().is_success() {
                     clear_reconnect_retry_cooldown(&self.last_reconnect_retry_at);
                 }
