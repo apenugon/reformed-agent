@@ -25,6 +25,20 @@ enum ImageMarkers {
     Omit,
 }
 
+fn is_synthetic_finalizer_retry_prompt(content: &str) -> bool {
+    matches!(
+        content.trim(),
+        "Re-issue the final response with explicit evidence + confidence now."
+            | "Re-issue the response now with concrete unique items and zero placeholders."
+            | "Execute now. Do not narrate intent; return concrete evidence or explicit BLOCKED state."
+            | "Re-issue the final response with required verified sections now."
+            | "Run the required web research now and re-issue the answer with URLs."
+            | "Run the Google Workspace setup/token probe now and re-issue the answer with exact blockers or email evidence."
+            | "Re-issue the final response now, anchored to the explicit user task and verified evidence."
+            | "Re-issue the final response with grounded repo research workstreams now."
+    )
+}
+
 fn latest_prompt_text(
     messages: &[Message],
     markers: ImageMarkers,
@@ -32,7 +46,13 @@ fn latest_prompt_text(
     let content = messages
         .iter()
         .rev()
-        .find(|m| matches!(m.role, hermes_core::MessageRole::User))
+        .find(|m| {
+            matches!(m.role, hermes_core::MessageRole::User)
+                && !m
+                    .content
+                    .as_deref()
+                    .is_some_and(is_synthetic_finalizer_retry_prompt)
+        })
         .and_then(|m| m.content.as_deref())?;
     let Some(parts) = crate::provider::parse_acp_multimodal_parts(content) else {
         return Some(std::borrow::Cow::Borrowed(content));
@@ -181,6 +201,16 @@ fn exploratory_problem_solving_system_hint(messages: &[Message]) -> Option<Strin
     )
 }
 
+fn contains_ascii_word(haystack: &str, word: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    haystack.match_indices(word).any(|(start, _)| {
+        let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let end = start + word.len();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        before_ok && after_ok
+    })
+}
+
 fn detect_web_research_intent(messages: &[Message]) -> bool {
     let user = latest_user_content(messages)
         .unwrap_or_default()
@@ -189,21 +219,22 @@ fn detect_web_research_intent(messages: &[Message]) -> bool {
         .unwrap_or_default()
         .to_ascii_lowercase();
     let combined = format!("{} {}", user, objective);
-    [
+    let phrases = [
         "web search",
         "search the web",
         "across the web",
         "online research",
         "internet research",
-        "browse",
-        "browser",
         "cite urls",
         "cite concrete urls",
-        "urls",
-        "http",
-    ]
-    .iter()
-    .any(|needle| combined.contains(needle))
+        "http://",
+        "https://",
+    ];
+    let words = ["browse", "browser", "urls"];
+    phrases.iter().any(|needle| combined.contains(needle))
+        || words
+            .iter()
+            .any(|word| contains_ascii_word(&combined, word))
 }
 
 fn web_research_system_hint(messages: &[Message], tool_schemas: &[ToolSchema]) -> Option<String> {
