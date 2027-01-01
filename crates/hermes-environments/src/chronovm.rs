@@ -545,7 +545,7 @@ impl TerminalBackend for ChronoVmBackend {
     }
 
     async fn file_exists(&self, path: &str) -> Result<bool, AgentError> {
-        let cmd = format!("test -e -- {}", sh_quote(path));
+        let cmd = format!("test -e {}", sh_quote(path));
         let output = self.exec_raw(&cmd, self.default_timeout.max(1)).await?;
         Ok(output.exit_code == 0)
     }
