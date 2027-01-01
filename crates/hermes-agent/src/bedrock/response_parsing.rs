@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // See LICENSE and NOTICE for copyright notices and Reformed Agent attribution.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use hermes_core::{
@@ -245,29 +246,128 @@ pub fn parse_bedrock_stream_events(json: &Value, model: &str) -> Result<LlmRespo
     })
 }
 
-pub(super) fn take_aws_event_stream_message(
-    buffer: &mut Vec<u8>,
-) -> Result<Option<AwsEventStreamMessage>, AgentError> {
-    if buffer.len() < 12 {
+#[derive(Debug, Default)]
+pub(super) struct AwsEventStreamBuffer {
+    bytes: Vec<u8>,
+    start: usize,
+}
+
+impl AwsEventStreamBuffer {
+    pub(super) fn extend_from_slice(&mut self, chunk: &[u8]) {
+        self.compact_if_needed();
+        self.bytes.extend_from_slice(chunk);
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.bytes.len() - self.start
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(super) fn compact_if_needed(&mut self) {
+        let remaining = self.bytes.len() - self.start;
+        if self.start >= remaining {
+            self.bytes.copy_within(self.start.., 0);
+            self.bytes.truncate(remaining);
+            self.start = 0;
+        }
+    }
+
+    fn pending(&self) -> &[u8] {
+        &self.bytes[self.start..]
+    }
+}
+
+pub(super) trait EventStreamBuffer {
+    type Message<'a>
+    where
+        Self: 'a;
+
+    fn take_message(&mut self) -> Result<Option<Self::Message<'_>>, AgentError>;
+}
+
+pub(super) trait BedrockEventStreamMessage {
+    fn payload(&self) -> &[u8];
+    fn message_type(&self) -> Option<&str>;
+    fn event_type(&self) -> Option<&str>;
+}
+
+#[derive(Default)]
+struct BedrockEventStreamHeaders<'a> {
+    message_type: Option<Cow<'a, str>>,
+    event_type: Option<Cow<'a, str>>,
+}
+
+pub(super) struct BorrowedAwsEventStreamMessage<'a> {
+    headers: BedrockEventStreamHeaders<'a>,
+    payload: &'a [u8],
+}
+
+impl BedrockEventStreamMessage for AwsEventStreamMessage {
+    fn payload(&self) -> &[u8] {
+        &self.payload
+    }
+
+    fn message_type(&self) -> Option<&str> {
+        self.headers.get(":message-type").map(String::as_str)
+    }
+
+    fn event_type(&self) -> Option<&str> {
+        self.headers.get(":event-type").map(String::as_str)
+    }
+}
+
+impl BedrockEventStreamMessage for BorrowedAwsEventStreamMessage<'_> {
+    fn payload(&self) -> &[u8] {
+        self.payload
+    }
+
+    fn message_type(&self) -> Option<&str> {
+        self.headers.message_type.as_deref()
+    }
+
+    fn event_type(&self) -> Option<&str> {
+        self.headers.event_type.as_deref()
+    }
+}
+
+struct EventStreamFrameLayout {
+    total_len: usize,
+    headers_end: usize,
+    payload_end: usize,
+}
+
+fn inspect_event_stream_frame(
+    pending: &[u8],
+) -> Result<Option<EventStreamFrameLayout>, AgentError> {
+    if pending.len() < 12 {
         return Ok(None);
     }
-    let total_len = read_be_u32(&buffer[0..4]) as usize;
-    let headers_len = read_be_u32(&buffer[4..8]) as usize;
+    let total_len = read_be_u32(&pending[0..4]) as usize;
+    let headers_len = read_be_u32(&pending[4..8]) as usize;
     if total_len < 16 {
         return Err(AgentError::LlmApi(format!(
             "Invalid Bedrock event stream frame length: {total_len}"
         )));
     }
-    if total_len > buffer.len() {
+    if total_len > pending.len() {
         return Ok(None);
     }
-    if headers_len > total_len.saturating_sub(16) {
+    if headers_len > total_len - 16 {
         return Err(AgentError::LlmApi(format!(
             "Invalid Bedrock event stream headers length: {headers_len}"
         )));
     }
+    Ok(Some(EventStreamFrameLayout {
+        total_len,
+        headers_end: 12 + headers_len,
+        payload_end: total_len - 4,
+    }))
+}
 
-    let frame: Vec<u8> = buffer.drain(..total_len).collect();
+fn verify_event_stream_checksums(frame: &[u8]) -> Result<(), AgentError> {
     let expected_prelude_crc = read_be_u32(&frame[8..12]);
     let actual_prelude_crc = crc32_ieee(&frame[..8]);
     if expected_prelude_crc != actual_prelude_crc {
@@ -276,34 +376,74 @@ pub(super) fn take_aws_event_stream_message(
         ));
     }
 
-    let expected_message_crc = read_be_u32(&frame[total_len - 4..total_len]);
-    let actual_message_crc = crc32_ieee(&frame[..total_len - 4]);
+    let crc_offset = frame.len() - 4;
+    let expected_message_crc = read_be_u32(&frame[crc_offset..]);
+    let actual_message_crc = crc32_ieee(&frame[..crc_offset]);
     if expected_message_crc != actual_message_crc {
         return Err(AgentError::LlmApi(
             "Invalid Bedrock event stream message checksum".to_string(),
         ));
     }
-
-    let headers_start = 12;
-    let headers_end = headers_start + headers_len;
-    let payload_end = total_len - 4;
-    Ok(Some(AwsEventStreamMessage {
-        headers: parse_aws_event_stream_headers(&frame[headers_start..headers_end])?,
-        payload: frame[headers_end..payload_end].to_vec(),
-    }))
+    Ok(())
 }
 
-pub(super) fn decode_bedrock_event_stream_message(
-    message: &AwsEventStreamMessage,
+impl EventStreamBuffer for AwsEventStreamBuffer {
+    type Message<'a> = BorrowedAwsEventStreamMessage<'a>;
+
+    fn take_message(&mut self) -> Result<Option<Self::Message<'_>>, AgentError> {
+        let Some(layout) = inspect_event_stream_frame(self.pending())? else {
+            self.compact_if_needed();
+            return Ok(None);
+        };
+        let frame_start = self.start;
+        self.start += layout.total_len;
+        let frame = &self.bytes[frame_start..self.start];
+        verify_event_stream_checksums(frame)?;
+        let headers = parse_bedrock_event_stream_headers(&frame[12..layout.headers_end])?;
+        Ok(Some(BorrowedAwsEventStreamMessage {
+            headers,
+            payload: &frame[layout.headers_end..layout.payload_end],
+        }))
+    }
+}
+
+impl EventStreamBuffer for Vec<u8> {
+    type Message<'a> = AwsEventStreamMessage;
+
+    fn take_message(&mut self) -> Result<Option<Self::Message<'_>>, AgentError> {
+        let Some(layout) = inspect_event_stream_frame(self)? else {
+            return Ok(None);
+        };
+        let result = {
+            let frame = &self[..layout.total_len];
+            verify_event_stream_checksums(frame).and_then(|()| {
+                let headers = parse_aws_event_stream_headers(&frame[12..layout.headers_end])?;
+                let payload = frame[layout.headers_end..layout.payload_end].to_vec();
+                Ok(AwsEventStreamMessage { headers, payload })
+            })
+        };
+        self.drain(..layout.total_len);
+        result.map(Some)
+    }
+}
+
+pub(super) fn take_aws_event_stream_message<B: EventStreamBuffer>(
+    buffer: &mut B,
+) -> Result<Option<B::Message<'_>>, AgentError> {
+    buffer.take_message()
+}
+
+pub(super) fn decode_bedrock_event_stream_message<M: BedrockEventStreamMessage>(
+    message: &M,
 ) -> Result<Option<Value>, AgentError> {
-    if message.payload.is_empty() {
+    if message.payload().is_empty() {
         return Ok(None);
     }
-    let payload: Value = serde_json::from_slice(&message.payload).map_err(|err| {
+    let payload: Value = serde_json::from_slice(message.payload()).map_err(|err| {
         AgentError::LlmApi(format!("Bedrock event stream JSON parse failed: {err}"))
     })?;
-    let message_type = message.headers.get(":message-type").map(String::as_str);
-    let event_type = message.headers.get(":event-type").map(String::as_str);
+    let message_type = message.message_type();
+    let event_type = message.event_type();
     if matches!(message_type, Some("exception"))
         || event_type.is_some_and(|event| event.ends_with("Exception"))
         || bedrock_stream_exception_status(event_type).is_some()
@@ -489,8 +629,49 @@ fn bedrock_stream_payload_exception_status(payload: &Value) -> Option<u16> {
     .find_map(|(key, status)| payload.get(*key).map(|_| *status))
 }
 
+enum RawHeaderValue<'a> {
+    Bool(bool),
+    Int(i64),
+    Bytes(&'a [u8]),
+    Str(&'a str),
+}
+
+impl<'a> RawHeaderValue<'a> {
+    fn into_cow_str(self) -> Cow<'a, str> {
+        match self {
+            Self::Bool(true) => Cow::Borrowed("true"),
+            Self::Bool(false) => Cow::Borrowed("false"),
+            Self::Int(v) => Cow::Owned(v.to_string()),
+            Self::Bytes(b) => Cow::Owned(hex::encode(b)),
+            Self::Str(s) => Cow::Borrowed(s),
+        }
+    }
+}
+
 fn parse_aws_event_stream_headers(raw: &[u8]) -> Result<HashMap<String, String>, AgentError> {
     let mut headers = HashMap::new();
+    visit_aws_event_stream_headers(raw, |name, value| {
+        headers.insert(name.to_string(), value.into_cow_str().into_owned());
+    })?;
+    Ok(headers)
+}
+
+fn parse_bedrock_event_stream_headers(
+    raw: &[u8],
+) -> Result<BedrockEventStreamHeaders<'_>, AgentError> {
+    let mut headers = BedrockEventStreamHeaders::default();
+    visit_aws_event_stream_headers(raw, |name, value| match name {
+        ":message-type" => headers.message_type = Some(value.into_cow_str()),
+        ":event-type" => headers.event_type = Some(value.into_cow_str()),
+        _ => {}
+    })?;
+    Ok(headers)
+}
+
+fn visit_aws_event_stream_headers<'a, F>(raw: &'a [u8], mut on_header: F) -> Result<(), AgentError>
+where
+    F: FnMut(&'a str, RawHeaderValue<'a>),
+{
     let mut offset = 0;
     while offset < raw.len() {
         let name_len = raw[offset] as usize;
@@ -500,98 +681,87 @@ fn parse_aws_event_stream_headers(raw: &[u8]) -> Result<HashMap<String, String>,
                 "Malformed Bedrock event stream header name".to_string(),
             ));
         }
-        let name = std::str::from_utf8(&raw[offset..offset + name_len])
-            .map_err(|err| {
-                AgentError::LlmApi(format!("Bedrock event stream header name UTF-8: {err}"))
-            })?
-            .to_string();
+        let name = std::str::from_utf8(&raw[offset..offset + name_len]).map_err(|err| {
+            AgentError::LlmApi(format!("Bedrock event stream header name UTF-8: {err}"))
+        })?;
         offset += name_len;
         let value_type = *raw.get(offset).ok_or_else(|| {
             AgentError::LlmApi("Malformed Bedrock event stream header value".to_string())
         })?;
         offset += 1;
-        match value_type {
-            0 => {
-                headers.insert(name, "true".to_string());
-            }
-            1 => {
-                headers.insert(name, "false".to_string());
-            }
-            2 => {
-                ensure_header_bytes(raw, offset, 1)?;
-                headers.insert(name, i8::from_be_bytes([raw[offset]]).to_string());
-                offset += 1;
-            }
-            3 => {
-                ensure_header_bytes(raw, offset, 2)?;
-                headers.insert(
-                    name,
-                    i16::from_be_bytes([raw[offset], raw[offset + 1]]).to_string(),
-                );
-                offset += 2;
-            }
-            4 => {
-                ensure_header_bytes(raw, offset, 4)?;
-                headers.insert(
-                    name,
-                    i32::from_be_bytes([
-                        raw[offset],
-                        raw[offset + 1],
-                        raw[offset + 2],
-                        raw[offset + 3],
-                    ])
-                    .to_string(),
-                );
-                offset += 4;
-            }
-            5 | 8 => {
-                ensure_header_bytes(raw, offset, 8)?;
-                headers.insert(
-                    name,
-                    i64::from_be_bytes([
-                        raw[offset],
-                        raw[offset + 1],
-                        raw[offset + 2],
-                        raw[offset + 3],
-                        raw[offset + 4],
-                        raw[offset + 5],
-                        raw[offset + 6],
-                        raw[offset + 7],
-                    ])
-                    .to_string(),
-                );
-                offset += 8;
-            }
-            6 => {
-                let len = read_header_len(raw, &mut offset)?;
-                ensure_header_bytes(raw, offset, len)?;
-                headers.insert(name, hex::encode(&raw[offset..offset + len]));
-                offset += len;
-            }
-            7 => {
-                let len = read_header_len(raw, &mut offset)?;
-                ensure_header_bytes(raw, offset, len)?;
-                let value = std::str::from_utf8(&raw[offset..offset + len])
-                    .map_err(|err| {
-                        AgentError::LlmApi(format!("Bedrock event stream header UTF-8: {err}"))
-                    })?
-                    .to_string();
-                headers.insert(name, value);
-                offset += len;
-            }
-            9 => {
-                ensure_header_bytes(raw, offset, 16)?;
-                headers.insert(name, hex::encode(&raw[offset..offset + 16]));
-                offset += 16;
-            }
-            other => {
-                return Err(AgentError::LlmApi(format!(
-                    "Unsupported Bedrock event stream header value type: {other}"
-                )));
-            }
+        let value = read_header_value(raw, &mut offset, value_type)?;
+        on_header(name, value);
+    }
+    Ok(())
+}
+
+fn read_header_value<'a>(
+    raw: &'a [u8],
+    offset: &mut usize,
+    value_type: u8,
+) -> Result<RawHeaderValue<'a>, AgentError> {
+    match value_type {
+        0 | 1 => Ok(RawHeaderValue::Bool(value_type == 0)),
+        2..=5 | 8 => read_header_int(raw, offset, value_type),
+        6 => {
+            let len = read_header_len(raw, offset)?;
+            Ok(RawHeaderValue::Bytes(read_header_bytes(raw, offset, len)?))
+        }
+        7 => {
+            let len = read_header_len(raw, offset)?;
+            let value =
+                std::str::from_utf8(read_header_bytes(raw, offset, len)?).map_err(|err| {
+                    AgentError::LlmApi(format!("Bedrock event stream header UTF-8: {err}"))
+                })?;
+            Ok(RawHeaderValue::Str(value))
+        }
+        9 => Ok(RawHeaderValue::Bytes(read_header_bytes(raw, offset, 16)?)),
+        other => Err(AgentError::LlmApi(format!(
+            "Unsupported Bedrock event stream header value type: {other}"
+        ))),
+    }
+}
+
+fn read_header_int(
+    raw: &[u8],
+    offset: &mut usize,
+    value_type: u8,
+) -> Result<RawHeaderValue<'static>, AgentError> {
+    match value_type {
+        2 => {
+            let b = read_header_bytes(raw, offset, 1)?;
+            Ok(RawHeaderValue::Int(i64::from(i8::from_be_bytes([b[0]]))))
+        }
+        3 => {
+            let b = read_header_bytes(raw, offset, 2)?;
+            Ok(RawHeaderValue::Int(i64::from(i16::from_be_bytes([
+                b[0], b[1],
+            ]))))
+        }
+        4 => {
+            let b = read_header_bytes(raw, offset, 4)?;
+            Ok(RawHeaderValue::Int(i64::from(i32::from_be_bytes([
+                b[0], b[1], b[2], b[3],
+            ]))))
+        }
+        _ => {
+            let b = read_header_bytes(raw, offset, 8)?;
+            Ok(RawHeaderValue::Int(i64::from_be_bytes([
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            ])))
         }
     }
-    Ok(headers)
+}
+
+fn read_header_bytes<'a>(
+    raw: &'a [u8],
+    offset: &mut usize,
+    len: usize,
+) -> Result<&'a [u8], AgentError> {
+    ensure_header_bytes(raw, *offset, len)?;
+    let slice = &raw[*offset..*offset + len];
+    *offset += len;
+    Ok(slice)
 }
 
 fn read_header_len(raw: &[u8], offset: &mut usize) -> Result<usize, AgentError> {
@@ -614,14 +784,47 @@ fn read_be_u32(bytes: &[u8]) -> u32 {
     u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
+const CRC32_IEEE_POLY: u32 = 0xedb8_8320;
+
+const CRC32_TABLES: [[u32; 256]; 4] = {
+    let mut tables = [[0u32; 256]; 4];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = 0u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (CRC32_IEEE_POLY & mask);
+            bit += 1;
+        }
+        tables[0][i] = crc;
+        i += 1;
+    }
+    let mut lane = 1usize;
+    while lane < 4 {
+        let mut entry = 0usize;
+        while entry < 256 {
+            let prev = tables[lane - 1][entry];
+            tables[lane][entry] = (prev >> 8) ^ tables[0][(prev & 0xff) as usize];
+            entry += 1;
+        }
+        lane += 1;
+    }
+    tables
+};
+
 pub(super) fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
-    for byte in bytes {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            let mask = 0u32.wrapping_sub(crc & 1);
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
+    let (chunks, remainder) = bytes.as_chunks::<4>();
+    for chunk in chunks {
+        let word = crc ^ u32::from_le_bytes(*chunk);
+        crc = CRC32_TABLES[3][(word & 0xff) as usize]
+            ^ CRC32_TABLES[2][((word >> 8) & 0xff) as usize]
+            ^ CRC32_TABLES[1][((word >> 16) & 0xff) as usize]
+            ^ CRC32_TABLES[0][(word >> 24) as usize];
+    }
+    for &byte in remainder {
+        crc = (crc >> 8) ^ CRC32_TABLES[0][((crc ^ u32::from(byte)) & 0xff) as usize];
     }
     !crc
 }
@@ -742,6 +945,10 @@ fn parse_openai_like_response(json: &Value, fallback_model: &str) -> Option<LlmR
             .map(str::to_string),
     })
 }
+
+#[cfg(test)]
+#[path = "event_stream_tests.rs"]
+mod event_stream_tests;
 
 #[cfg(all(test, any(coverage, feature = "coverage-gen")))]
 #[path = "response_parsing_coverage_gen.rs"]

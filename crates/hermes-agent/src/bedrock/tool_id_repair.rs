@@ -17,6 +17,8 @@ use hermes_core::Message;
 use hermes_core::StreamChunk;
 use hermes_core::ToolCall;
 
+use super::response_parsing::AwsEventStreamBuffer;
+
 /// Maximum length permitted by AWS Bedrock Converse `toolUseId` validation.
 pub const MAX_BEDROCK_TOOL_USE_ID_LEN: usize = 64;
 
@@ -294,7 +296,7 @@ fn disambiguated_wire_id(base: &str, suffix_index: usize) -> String {
 }
 
 pub(super) struct BedrockStreamState {
-    buffer: Vec<u8>,
+    buffer: AwsEventStreamBuffer,
     saw_tool_delta: bool,
     remapper: ToolUseIdRemapper,
     stream_block_ids: HashMap<u32, String>,
@@ -303,7 +305,7 @@ pub(super) struct BedrockStreamState {
 impl BedrockStreamState {
     pub(super) fn new(remapper: ToolUseIdRemapper) -> Self {
         Self {
-            buffer: Vec::new(),
+            buffer: AwsEventStreamBuffer::default(),
             saw_tool_delta: false,
             remapper,
             stream_block_ids: HashMap::new(),
@@ -318,15 +320,26 @@ impl BedrockStreamState {
         emitted: &mut Vec<StreamChunk>,
     ) -> Result<(), AgentError> {
         self.buffer.extend_from_slice(bytes);
-        while let Some(message) = super::take_aws_event_stream_message(&mut self.buffer)? {
-            let Some(event) = super::decode_bedrock_event_stream_message(&message)? else {
+        let result = self.drain_buffered_frames(emitted);
+        self.buffer.compact_if_needed();
+        result
+    }
+
+    fn drain_buffered_frames(&mut self, emitted: &mut Vec<StreamChunk>) -> Result<(), AgentError> {
+        loop {
+            let maybe_event = {
+                let Some(message) = super::take_aws_event_stream_message(&mut self.buffer)? else {
+                    return Ok(());
+                };
+                super::decode_bedrock_event_stream_message(&message)?
+            };
+            let Some(event) = maybe_event else {
                 continue;
             };
             for chunk in super::bedrock_stream_event_to_chunks(&event)? {
                 emitted.push(self.normalize_chunk(chunk));
             }
         }
-        Ok(())
     }
 
     fn normalize_chunk(&mut self, mut chunk: StreamChunk) -> StreamChunk {
