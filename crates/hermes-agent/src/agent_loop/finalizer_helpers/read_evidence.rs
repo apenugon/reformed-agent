@@ -4,8 +4,8 @@
 enum ReadEvidence {
     Invalid,
     Missing(usize),
-    Structured,
-    Text(usize, String),
+    Structured(usize, String),
+    Text(usize, usize, String),
     Matching(usize),
 }
 
@@ -20,22 +20,36 @@ struct SearchRecord {
     text: String,
 }
 
+fn is_tool_error_json(obj: &serde_json::Map<String, Value>) -> bool {
+    if obj.get("success") == Some(&Value::Bool(false)) {
+        return true;
+    }
+    obj.get("status").and_then(Value::as_str).is_some_and(|s| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "error" | "failed" | "failure" | "denied" | "blocked"
+        )
+    })
+}
+
 fn missing_read_evidence(
     obj: &serde_json::Map<String, Value>,
     path: &str,
     root: &Path,
     result: usize,
 ) -> ReadEvidence {
-    // The registry wraps successful reads of files containing an error field.
     let missing_file = obj.len() == 1
         && obj
             .get("error")
             .and_then(Value::as_str)
-            .and_then(|s| s.strip_prefix("Tool execution failed: I/O error: Failed to read file '"))
+            .and_then(|s| {
+                s.strip_prefix("Tool execution failed: I/O error: Failed to read file '")
+                    .or_else(|| s.strip_prefix("Tool execution failed: Failed to read file '"))
+            })
             .and_then(|s| s.rsplit_once("': "))
             .is_some_and(|(reported, reason)| {
                 !reported.is_empty()
-                    && reason.ends_with(" (os error 2)")
+                    && (reason.ends_with(" (os error 2)") || reason.ends_with(" (os error 3)"))
                     && root.join(reported) == root.join(path)
             });
     if missing_file {
@@ -43,6 +57,11 @@ fn missing_read_evidence(
     } else {
         ReadEvidence::Invalid
     }
+}
+
+fn is_json_container_text(text: &str) -> bool {
+    text.trim_start().starts_with(['{', '['])
+        && serde_json::from_str::<Value>(text).is_ok_and(|v| v.is_object() || v.is_array())
 }
 
 fn read_evidence(
@@ -59,34 +78,33 @@ fn read_evidence(
     };
     let Some(obj) = reply.as_object() else {
         return if reply.is_array() {
-            ReadEvidence::Structured
+            ReadEvidence::Structured(result, body.to_string())
         } else {
             ReadEvidence::Invalid
         };
     };
-    if obj.contains_key("error") {
+    if obj.get("error").is_some_and(|v| !v.is_null()) {
         return missing_read_evidence(obj, path, root, result);
     }
-    if (obj.contains_key("status") || obj.contains_key("success"))
-        && looks_like_tool_error_output(body)
-    {
+    if is_tool_error_json(obj) {
         return ReadEvidence::Invalid;
     }
-    let Some(text) = reply["result"].as_str() else {
-        return ReadEvidence::Structured;
+    let Some(text) = (obj.len() == 1)
+        .then(|| obj.get("result").and_then(Value::as_str))
+        .flatten()
+    else {
+        return ReadEvidence::Structured(result, body.to_string());
     };
     if budget::is_shortened(text) {
         return ReadEvidence::Invalid;
     }
-    // A document with a result field is not a text envelope. The registry
-    // also wraps files which would otherwise look like an envelope.
-    if obj.len() != 1 || text.trim_start().starts_with('{') {
-        return ReadEvidence::Structured;
+    if is_json_container_text(text) {
+        return ReadEvidence::Structured(result, text.to_string());
     }
     if value.is_some_and(|answer| read_contains_requested_value(user, answer, text)) {
         ReadEvidence::Matching(call)
     } else {
-        ReadEvidence::Text(result, text.to_string())
+        ReadEvidence::Text(call, result, text.to_string())
     }
 }
 
@@ -98,22 +116,20 @@ fn is_turn_user_boundary(msg: &Message) -> bool {
             .is_some_and(is_synthetic_finalizer_retry_prompt)
 }
 
-// Only pair tool results with earlier calls from this turn.
-fn current_reads(
-    messages: &[Message],
-    user: &str,
-    value: Option<&str>,
-    root: &Path,
-) -> HashMap<PathBuf, Vec<ReadRecord>> {
+// Pair current-turn tool calls with later tool results matching tool name and call id.
+fn paired_turn_tool_calls<'a>(
+    messages: &'a [Message],
+    tool_name: &str,
+) -> Vec<(usize, usize, Value, &'a str)> {
     let mut completed = HashMap::new();
-    let mut reads: HashMap<_, Vec<_>> = HashMap::new();
+    let mut paired = Vec::new();
     for (idx, msg) in messages
         .iter()
         .enumerate()
         .rev()
         .take_while(|(_, m)| !is_turn_user_boundary(m))
     {
-        if msg.role == MessageRole::Tool && msg.name.as_deref() == Some("read_file") {
+        if msg.role == MessageRole::Tool && msg.name.as_deref() == Some(tool_name) {
             if let (Some(id), Some(body)) = (
                 msg.tool_call_id.as_deref().filter(|s| !s.is_empty()),
                 msg.content.as_deref(),
@@ -126,37 +142,46 @@ fn current_reads(
             continue;
         }
         for call in msg.tool_calls.iter().flatten() {
-            if call.function.name != "read_file" {
+            if call.function.name != tool_name {
                 continue;
             }
-            let Some((result, body)) = completed.remove(call.id.as_str()) else {
+            let Some((result_idx, body)) = completed.remove(call.id.as_str()) else {
                 continue;
             };
-            let Ok(args) = serde_json::from_str::<Value>(&call.function.arguments) else {
-                continue;
-            };
-            let Some(path) = args["path"].as_str().filter(|s| !s.trim().is_empty()) else {
-                continue;
-            };
-            reads.entry(root.join(path)).or_default().push(ReadRecord {
-                raw_path: path.to_string(),
-                evidence: read_evidence(body, path, root, user, value, idx, result),
-            });
+            if let Ok(args) = serde_json::from_str::<Value>(&call.function.arguments) {
+                paired.push((idx, result_idx, args, body));
+            }
         }
+    }
+    paired
+}
+
+fn current_reads(
+    messages: &[Message],
+    user: &str,
+    value: Option<&str>,
+    root: &Path,
+) -> HashMap<PathBuf, Vec<ReadRecord>> {
+    let mut reads: HashMap<_, Vec<_>> = HashMap::new();
+    for (call_idx, result_idx, args, body) in paired_turn_tool_calls(messages, "read_file") {
+        let Some(path) = args["path"].as_str().filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        reads.entry(root.join(path)).or_default().push(ReadRecord {
+            raw_path: path.to_string(),
+            evidence: read_evidence(body, path, root, user, value, call_idx, result_idx),
+        });
     }
     reads
 }
 
-fn search_result_text(body: &str) -> Option<String> {
-    let reply = serde_json::from_str::<Value>(body).ok()?;
-    let obj = reply.as_object()?;
-    if obj.contains_key("error")
-        || obj.get("truncated").and_then(Value::as_bool) == Some(true)
-        || ((obj.contains_key("status") || obj.contains_key("success"))
-            && looks_like_tool_error_output(body))
-    {
-        return None;
-    }
+fn has_usable_read(records: &[ReadRecord]) -> bool {
+    records
+        .iter()
+        .any(|r| !matches!(r.evidence, ReadEvidence::Invalid))
+}
+
+fn collect_search_entries(obj: &serde_json::Map<String, Value>) -> Option<String> {
     if let Some(matches) = obj.get("matches").and_then(Value::as_array) {
         let mut lines = Vec::new();
         for hit in matches {
@@ -169,6 +194,31 @@ fn search_result_text(body: &str) -> Option<String> {
         }
         return Some(lines.join("\n"));
     }
+    let files = obj.get("files").and_then(Value::as_array)?;
+    let mut lines = Vec::new();
+    for entry in files {
+        if let Some(path) = entry
+            .as_str()
+            .or_else(|| entry.get("path").and_then(Value::as_str))
+        {
+            lines.push(path);
+        }
+    }
+    Some(lines.join("\n"))
+}
+
+fn search_result_text(body: &str) -> Option<String> {
+    let reply = serde_json::from_str::<Value>(body).ok()?;
+    let obj = reply.as_object()?;
+    if obj.get("error").is_some_and(|v| !v.is_null())
+        || obj.get("truncated").and_then(Value::as_bool) == Some(true)
+        || is_tool_error_json(obj)
+    {
+        return None;
+    }
+    if let Some(entries) = collect_search_entries(obj) {
+        return Some(entries);
+    }
     obj.get("result")
         .and_then(Value::as_str)
         .filter(|text| !budget::is_shortened(text))
@@ -176,51 +226,48 @@ fn search_result_text(body: &str) -> Option<String> {
 }
 
 fn current_searches(messages: &[Message], root: &Path) -> Vec<SearchRecord> {
-    let mut completed = HashMap::new();
     let mut searches = Vec::new();
-    for (idx, msg) in messages
-        .iter()
-        .enumerate()
-        .rev()
-        .take_while(|(_, m)| !is_turn_user_boundary(m))
-    {
-        if msg.role == MessageRole::Tool && msg.name.as_deref() == Some("search_files") {
-            if let (Some(id), Some(body)) = (
-                msg.tool_call_id.as_deref().filter(|s| !s.is_empty()),
-                msg.content.as_deref(),
-            ) {
-                completed.insert(id, (idx, body));
-            }
+    for (_, result_idx, args, body) in paired_turn_tool_calls(messages, "search_files") {
+        if args["pattern"].as_str().is_none_or(|s| s.trim().is_empty()) {
             continue;
         }
-        if msg.role != MessageRole::Assistant {
+        let Some(text) = search_result_text(body) else {
             continue;
-        }
-        for call in msg.tool_calls.iter().flatten() {
-            if call.function.name != "search_files" {
-                continue;
-            }
-            let Some((result_idx, body)) = completed.remove(call.id.as_str()) else {
-                continue;
-            };
-            let Ok(args) = serde_json::from_str::<Value>(&call.function.arguments) else {
-                continue;
-            };
-            let Some(text) = search_result_text(body) else {
-                continue;
-            };
-            let path = args["path"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .map(|p| root.join(p));
-            searches.push(SearchRecord {
-                result_idx,
-                path,
-                text,
-            });
-        }
+        };
+        let path = args["path"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(|p| root.join(p));
+        searches.push(SearchRecord {
+            result_idx,
+            path,
+            text,
+        });
     }
     searches
+}
+
+fn branch_reads_satisfy(
+    records: &[ReadRecord],
+    token: &str,
+    cite_file: bool,
+    answer: &str,
+    after_idx: Option<usize>,
+) -> bool {
+    if records.is_empty() {
+        return false;
+    }
+    let all_matching = records.iter().all(|r| {
+        matches!(r.evidence, ReadEvidence::Matching(start) if after_idx.is_none_or(|m| start > m))
+    });
+    if all_matching {
+        return true;
+    }
+    cite_file
+        && names_read_file(answer, token)
+        && records.iter().all(|r| {
+            matches!(r.evidence, ReadEvidence::Text(start, _, _) if after_idx.is_none_or(|m| start > m))
+        })
 }
 
 // No condition means both files are required. An unfamiliar condition must
@@ -231,13 +278,15 @@ fn conditional_read_supported(
     next: &str,
     primary: &[ReadRecord],
     backup: &[ReadRecord],
+    cite_file: bool,
+    answer: &str,
 ) -> Option<bool> {
     let (_, tail) = user.split_once(first)?;
     let (gap, _) = tail.split_once(next)?;
-    if !gap
-        .split_whitespace()
-        .any(|word| word.eq_ignore_ascii_case("if"))
-    {
+    if !gap.split_whitespace().any(|word| {
+        word.trim_matches(|c: char| c.is_ascii_punctuation())
+            .eq_ignore_ascii_case("if")
+    }) {
         return None;
     }
     static MISSING: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -250,11 +299,9 @@ fn conditional_read_supported(
         return Some(false);
     }
     if backup.is_empty() {
-        return Some(
-            primary
-                .iter()
-                .all(|r| matches!(r.evidence, ReadEvidence::Matching(_))),
-        );
+        return Some(branch_reads_satisfy(
+            primary, first, cite_file, answer, None,
+        ));
     }
     let mut last_missing = 0;
     for read in primary {
@@ -263,11 +310,13 @@ fn conditional_read_supported(
         };
         last_missing = last_missing.max(end);
     }
-    Some(
-        backup
-            .iter()
-            .all(|r| matches!(r.evidence, ReadEvidence::Matching(start) if start > last_missing)),
-    )
+    Some(branch_reads_satisfy(
+        backup,
+        next,
+        cite_file,
+        answer,
+        Some(last_missing),
+    ))
 }
 
 fn searches_precede_call(
@@ -285,38 +334,129 @@ fn searches_precede_call(
     })
 }
 
+fn requests_linked_read(user: &str, read_targets: &[String], needs_search: bool) -> bool {
+    if needs_search && read_targets.is_empty() {
+        return true;
+    }
+    static INDIRECT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)\b(?:it\s+(?:points\s+to|names|lists|references)|points\s+to|named\s+in|listed\s+in|referenced\s+in)\b",
+        )
+        .expect("valid indirect read pattern")
+    });
+    INDIRECT.is_match(user)
+}
+
+fn mentions_delimited_path(text: &str, needle: &str) -> bool {
+    text.match_indices(needle).any(|(at, _)| {
+        let before = text[..at].trim_end_matches(['`', '\'', '"', '(', '[', '*']);
+        let after = text[at + needle.len()..]
+            .trim_start_matches(['`', '\'', '"', ')', ']', ',', ';', ':', '.', '?', '!', '*']);
+        let before_ok = before
+            .chars()
+            .next_back()
+            .is_none_or(|c| c.is_whitespace() || matches!(c, '=' | ',' | ':' | ';'));
+        let after_ok = after
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || matches!(c, ',' | ';' | '}' | ']'));
+        before_ok && after_ok
+    })
+}
+
+fn source_mentions_path(
+    text: &str,
+    source_dir: Option<&Path>,
+    raw_path: &str,
+    root: &Path,
+) -> bool {
+    let norm_text = text.replace('\\', "/");
+    let norm_raw = raw_path.replace('\\', "/");
+    let stripped = norm_raw.strip_prefix("./").unwrap_or(&norm_raw);
+    let dotted = format!("./{stripped}");
+    let mut owned = vec![dotted];
+    for base in [Some(root), source_dir].into_iter().flatten() {
+        if let Ok(rel) = root.join(raw_path).strip_prefix(base) {
+            let rel_s = rel.to_string_lossy().replace('\\', "/");
+            if !rel_s.is_empty() {
+                owned.push(format!("./{rel_s}"));
+                owned.push(rel_s);
+            }
+        }
+    }
+    std::iter::once(norm_raw.as_str())
+        .chain(std::iter::once(stripped))
+        .chain(owned.iter().map(String::as_str))
+        .filter(|c| !c.is_empty())
+        .any(|c| mentions_delimited_path(&norm_text, c))
+}
+
+fn linked_read_sources<'a>(
+    reads: &'a HashMap<PathBuf, Vec<ReadRecord>>,
+    read_targets: &[String],
+    searches: &'a [SearchRecord],
+    search_scopes: &[PathBuf],
+    needs_search: bool,
+    root: &Path,
+) -> Vec<(usize, Option<PathBuf>, &'a str)> {
+    let mut sources = Vec::new();
+    if needs_search {
+        for scope in search_scopes {
+            sources.extend(
+                searches
+                    .iter()
+                    .filter(|s| s.path.as_ref() == Some(scope))
+                    .map(|s| (s.result_idx, s.path.clone(), s.text.as_str())),
+            );
+        }
+        if search_scopes.is_empty() {
+            sources.extend(
+                searches
+                    .iter()
+                    .map(|s| (s.result_idx, s.path.clone(), s.text.as_str())),
+            );
+        }
+    }
+    for token in read_targets {
+        let joined = root.join(token);
+        let dir = joined.parent().map(Path::to_path_buf);
+        for record in reads.get(&joined).into_iter().flatten() {
+            match &record.evidence {
+                ReadEvidence::Text(_, result_idx, text)
+                | ReadEvidence::Structured(result_idx, text) => {
+                    sources.push((*result_idx, dir.clone(), text.as_str()));
+                }
+                _ => {}
+            }
+        }
+    }
+    sources
+}
+
 fn linked_read_supported(
     reads: &HashMap<PathBuf, Vec<ReadRecord>>,
     read_targets: &[String],
     searches: &[SearchRecord],
     search_scopes: &[PathBuf],
+    needs_search: bool,
     root: &Path,
 ) -> bool {
-    let mut sources: Vec<(usize, &str)> = Vec::new();
-    for scope in search_scopes {
-        sources.extend(
-            searches
-                .iter()
-                .filter(|s| s.path.as_ref() == Some(scope))
-                .map(|s| (s.result_idx, s.text.as_str())),
-        );
-    }
-    if search_scopes.is_empty() {
-        sources.extend(searches.iter().map(|s| (s.result_idx, s.text.as_str())));
-    }
-    for token in read_targets {
-        for record in reads.get(&root.join(token)).into_iter().flatten() {
-            if let ReadEvidence::Text(result_idx, text) = &record.evidence {
-                sources.push((*result_idx, text.as_str()));
-            }
-        }
-    }
+    let sources = linked_read_sources(
+        reads,
+        read_targets,
+        searches,
+        search_scopes,
+        needs_search,
+        root,
+    );
     reads.values().flatten().any(|record| {
         let ReadEvidence::Matching(call_idx) = record.evidence else {
             return false;
         };
-        sources.iter().any(|(result_idx, text)| {
-            *result_idx < call_idx && names_read_file(text, &record.raw_path)
-        })
+        (!needs_search || searches_precede_call(searches, search_scopes, call_idx))
+            && sources.iter().any(|(result_idx, dir, text)| {
+                *result_idx < call_idx
+                    && source_mentions_path(text, dir.as_deref(), &record.raw_path, root)
+            })
     })
 }

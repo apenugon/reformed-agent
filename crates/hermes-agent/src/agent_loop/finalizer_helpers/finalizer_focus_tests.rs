@@ -94,6 +94,7 @@ mod finalizer_focus_tests {
             "Check http_status code handling.",
             "List curls and hurls.",
             "rebrowserless test runner",
+            "Inspect extract_urls, allowed_urls, browser_config, file_browser and browse_dir.",
         ] {
             assert!(
                 !detect_web_research_intent(&[Message::user(benign)]),
@@ -356,11 +357,107 @@ mod finalizer_focus_tests {
 
     #[test]
     fn unfamiliar_conditional_read_still_retries() {
-        let unfamiliar = lookup(
+        for prompt in [
             "Use read_file on live.cfg. If outdated, read old.cfg. Return only the region.",
-            "live.cfg",
-            "region=NORTH",
+            "Use read_file on live.cfg. (If outdated, read old.cfg.) Return only the region.",
+        ] {
+            let mut m = lookup(prompt, "live.cfg", "region=NORTH");
+            assert!(retry(&m, "NORTH"), "{prompt}");
+            m.extend(read("backup", "old.cfg", "region=SOUTH"));
+            assert!(retry(&m, "SOUTH"), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn linked_reads_cannot_bypass_single_file_or_out_of_order_search() {
+        // Unrequested search_files and incidental filename words cannot bypass single-file reads.
+        let single = "Use read_file on colour.txt. Return only the value.";
+        let mut unrequested = vec![Message::user(single)];
+        unrequested.extend(search("s1", "west", None, json!({"files": ["other.txt"]})));
+        unrequested.extend(read("r1", "colour.txt", "# value table\nwest=BLUE"));
+        unrequested.extend(read("r2", "other.txt", "west=GREEN"));
+        unrequested.extend(read("r3", "value", "west=GREEN"));
+        assert!(retry(&unrequested, "GREEN"));
+        assert!(!retry(&unrequested, "BLUE"));
+
+        // Combined search + index rejects a search executed after the linked read.
+        let combined = "Use search_files in /work/routes and read_file on /work/index.txt. Read the report it points to. Return only the code.";
+        let mut late_search = lookup(combined, "/work/index.txt", "CASE412=/work/report-b.txt");
+        late_search.extend(read("r2", "/work/report-b.txt", "result=ACORN"));
+        late_search.extend(search(
+            "s1",
+            "CASE412",
+            Some("/work/routes"),
+            json!({"files": []}),
+        ));
+        assert!(retry(&late_search, "ACORN"));
+    }
+
+    #[test]
+    fn files_only_object_search_delimited_and_json_indexes_and_failed_dir_read() {
+        let prompt = "Use search_files with pattern CASE412 in /work/routes. Use read_file on the report it points to. Reply with just the uppercase code.";
+        for body in [
+            json!({"files": [r"C:\work\report-b.txt"]}),
+            json!({"files": [{"path": r"C:\work\report-b.txt", "name": "report-b.txt", "is_dir": false}]}),
+        ] {
+            let mut m = vec![Message::user(prompt)];
+            // Prior failed read_file on search directory recovers cleanly.
+            let mut failed_dir = read("bad", "/work/routes", "");
+            failed_dir[1].content = Some(json!({"error": "Is a directory"}).to_string());
+            m.extend(failed_dir);
+            m.extend(search("s1", "CASE412", Some("/work/routes"), body));
+            m.extend(read("r1", "C:/work/report-b.txt", "result=ACORN\n"));
+            assert!(!retry(&m, "ACORN"));
+        }
+        // Empty search pattern is ignored.
+        let mut empty_pat = vec![Message::user(prompt)];
+        empty_pat.extend(search(
+            "s1",
+            " ",
+            Some("/work/routes"),
+            json!({"files": ["/work/report-b.txt"]}),
+        ));
+        empty_pat.extend(read("r1", "/work/report-b.txt", "result=ACORN\n"));
+        assert!(retry(&empty_pat, "ACORN"));
+
+        // JSON index + delimited INI index with relative path both link cleanly.
+        let idx_prompt =
+            "Use read_file on index.json. Read the report it points to. Return only the code.";
+        let mut json_idx = lookup(idx_prompt, "index.json", "");
+        json_idx[2].content = Some(
+            r#"{"report":"./report-b.txt","error":null,"status":"ok","note":"missing 'id'"}"#
+                .into(),
         );
-        assert!(retry(&unfamiliar, "NORTH"));
+        json_idx.extend(read("r2", "report-b.txt", "result=CEDAR"));
+        assert!(!retry(&json_idx, "CEDAR"));
+    }
+
+    #[test]
+    fn structured_json_edge_cases_and_windows_os_error_3_and_cite_fallback() {
+        // Wrapped array, {"units":8,"result":""}, malformed JSON, and '{'-prefixed plain text.
+        let pair_prompt = "Use read_file on bands.ini and sale.json. Return only the label.";
+        let mut pair = lookup(pair_prompt, "bands.ini", "large=TEAL");
+        pair.extend(read("sale", "sale.json", ""));
+        for ok_body in [
+            json!({"result": "[{\"units\":8}]"}).to_string(),
+            r#"{"units":8,"result":""}"#.to_string(),
+            r#"{"units":8,"error":null}"#.to_string(),
+        ] {
+            pair[4].content = Some(ok_body);
+            assert!(!retry(&pair, "TEAL"));
+        }
+        let plain = lookup(
+            "Use read_file on ./stock.tsv. Return only the code for 71.",
+            "./stock.tsv",
+            "{note}\n71,AMBER\n",
+        );
+        assert!(!retry(&plain, "AMBER"));
+
+        // Windows os error 3 + tail-read prefix + non-concise cite_file fallback.
+        let fb_prompt = "Try read_file on sub/live.cfg first. Only if missing, read old.cfg. Explain the region.";
+        let mut fb = lookup(fb_prompt, "sub/live.cfg", "");
+        fb[2].content = Some(json!({"error": "Tool execution failed: Failed to read file 'sub/live.cfg': The system cannot find the path specified. (os error 3)"}).to_string());
+        fb.extend(read("backup", "old.cfg", "region=SOUTH"));
+        assert!(!retry(&fb, "From old.cfg: SOUTH."));
     }
 }

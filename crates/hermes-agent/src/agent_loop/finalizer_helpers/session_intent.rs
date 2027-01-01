@@ -214,12 +214,16 @@ fn exploratory_problem_solving_system_hint(messages: &[Message]) -> Option<Strin
     )
 }
 
+fn is_ascii_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
 fn contains_ascii_word(haystack: &str, word: &str) -> bool {
     let bytes = haystack.as_bytes();
     haystack.match_indices(word).any(|(start, _)| {
-        let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let before_ok = start == 0 || !is_ascii_word_byte(bytes[start - 1]);
         let end = start + word.len();
-        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !is_ascii_word_byte(bytes[end]);
         before_ok && after_ok
     })
 }

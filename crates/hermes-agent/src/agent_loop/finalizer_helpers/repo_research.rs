@@ -145,7 +145,10 @@ fn requested_read_paths(
             if !prior.is_some_and(|end| REFERENCE.is_match(&user[end..token.end()])) {
                 paths.push(name);
             }
-        } else if reads.contains_key(&root.join(&name)) {
+        } else if reads
+            .get(&root.join(&name))
+            .is_some_and(|records| has_usable_read(records))
+        {
             words.push(name);
         }
     }
@@ -202,8 +205,10 @@ fn partition_search_scopes(
     let mut read_targets = Vec::new();
     for token in paths {
         let joined = root.join(token);
-        if !reads.contains_key(&joined) && searches.iter().any(|s| s.path.as_ref() == Some(&joined))
-        {
+        let has_read = reads
+            .get(&joined)
+            .is_some_and(|records| has_usable_read(records));
+        if !has_read && searches.iter().any(|s| s.path.as_ref() == Some(&joined)) {
             search_scopes.push(joined);
         } else {
             read_targets.push(token.clone());
@@ -234,11 +239,11 @@ fn evaluate_read_targets(
         if call.is_none()
             && !results
                 .iter()
-                .any(|r| matches!(r.evidence, ReadEvidence::Text(_, _)))
+                .any(|r| matches!(r.evidence, ReadEvidence::Text(_, _, _)))
         {
             if !results
                 .iter()
-                .any(|r| matches!(r.evidence, ReadEvidence::Structured))
+                .any(|r| matches!(r.evidence, ReadEvidence::Structured(_, _)))
             {
                 return None;
             }
@@ -250,6 +255,21 @@ fn evaluate_read_targets(
         cited |= cite_file && names_read_file(answer, token);
     }
     Some((matched_call, cited, structured))
+}
+
+fn match_conditional_read(
+    user: &str,
+    read_targets: &[String],
+    reads: &HashMap<PathBuf, Vec<ReadRecord>>,
+    root: &Path,
+    cite_file: bool,
+    answer: &str,
+) -> Option<bool> {
+    let [first, next] = read_targets else {
+        return None;
+    };
+    let ev = |p: &str| reads.get(&root.join(p)).map(Vec::as_slice).unwrap_or(&[]);
+    conditional_read_supported(user, first, next, ev(first), ev(next), cite_file, answer)
 }
 
 // Match a read to its result in this turn. A reply can cite the requested
@@ -273,11 +293,10 @@ fn answer_matches_requested_read(messages: &[Message], answer: &str, anchors: &[
     }
     let (search_scopes, read_targets) = partition_search_scopes(&paths, &reads, &searches, &root);
     if search_scopes.is_empty() {
-        if let [first, next] = read_targets.as_slice() {
-            let ev = |p: &str| reads.get(&root.join(p)).map(Vec::as_slice).unwrap_or(&[]);
-            if let Some(ok) = conditional_read_supported(&user, first, next, ev(first), ev(next)) {
-                return ok;
-            }
+        if let Some(ok) =
+            match_conditional_read(&user, &read_targets, &reads, &root, cite_file, answer)
+        {
+            return ok;
         }
     }
     let Some((matched_call, cited, structured)) =
@@ -293,7 +312,15 @@ fn answer_matches_requested_read(messages: &[Message], answer: &str, anchors: &[
         return true;
     }
     value.is_some()
-        && linked_read_supported(&reads, &read_targets, &searches, &search_scopes, &root)
+        && requests_linked_read(&user, &read_targets, needs_search)
+        && linked_read_supported(
+            &reads,
+            &read_targets,
+            &searches,
+            &search_scopes,
+            needs_search,
+            &root,
+        )
 }
 
 fn finalizer_task_focus_requires_retry(
