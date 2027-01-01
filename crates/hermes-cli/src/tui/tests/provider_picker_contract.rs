@@ -278,13 +278,13 @@ fn configured_provider_picker_reports_configured_auth_without_exposing_keys() {
         None,
         None,
     );
-    insert_auth_provider(&mut app, "beta-env", None, Some(" PATH "), None);
+    insert_auth_provider(&mut app, "beta-env", None, Some(" HERMES_HOME "), None);
     insert_auth_provider(
         &mut app,
         "delta-dedup",
         Some("synthetic-env-key"),
-        Some(" PATH "),
-        Some("PATH"),
+        Some(" HERMES_HOME "),
+        Some("HERMES_HOME"),
     );
     insert_auth_provider(
         &mut app,
@@ -313,9 +313,10 @@ fn configured_provider_picker_reports_configured_auth_without_exposing_keys() {
     let direct = detail("alpha-direct");
     assert!(direct.ends_with("• auth:config"), "{direct}");
     assert!(!direct.contains("synthetic-secret"), "{direct}");
-    assert!(detail("beta-env").ends_with("• auth:env:PATH"));
+    let env_only = detail("beta-env");
+    assert!(env_only.ends_with("• auth:env:HERMES_HOME"), "{env_only}");
     let dedup = detail("delta-dedup");
-    assert!(dedup.ends_with("• auth:env:PATH"), "{dedup}");
+    assert!(dedup.ends_with("• auth:env:HERMES_HOME"), "{dedup}");
     assert!(!dedup.contains("synthetic-env-key"), "{dedup}");
     assert!(detail("gamma-missing")
         .contains("auth:missing (setup: /auth gamma-missing or HERMES_TEST_ABSENT_PICKER_KEY)"));
