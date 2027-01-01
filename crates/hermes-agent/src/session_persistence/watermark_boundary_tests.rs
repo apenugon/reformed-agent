@@ -365,3 +365,36 @@ fn upsert_recover_and_fast_path_append_propagate_write_errors() {
     assert!(err.to_string().contains("session upd blocked"));
     conn.execute_batch("DROP TRIGGER block_sess_upd").unwrap();
 }
+
+#[test]
+fn prompt_edit_preserves_retained_ids_and_refreshes_watermark_max_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionPersistence::new(tmp.path());
+    let mut msgs = vec![
+        Message::system("old prompt"),
+        Message::user("keep user"),
+        Message::assistant("keep reply"),
+    ];
+    store
+        .persist_session("pe", &msgs, None, None, None, None)
+        .unwrap();
+    let conn = Connection::open(store.db_path()).unwrap();
+    let max_id = || -> i64 {
+        conn.query_row(
+            "SELECT MAX(id) FROM messages WHERE session_id = 'pe' AND active = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let before = max_id();
+    msgs[0] = Message::system("new prompt");
+    store
+        .persist_session("pe", &msgs, None, None, None, None)
+        .unwrap();
+    assert_eq!(max_id(), before);
+    assert_eq!(
+        store.lock_pool().as_ref().unwrap().watermarks["pe"].max_id,
+        before
+    );
+}
