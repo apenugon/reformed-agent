@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use indexmap::IndexMap;
 use regex::Regex;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -15,7 +16,7 @@ use hermes_core::{
     tool_schema, CommandOutput, JsonSchema, TerminalBackend, ToolError, ToolHandler, ToolSchema,
 };
 
-use crate::ansi_strip::{strip_ansi, strip_ansi_in_value};
+use crate::ansi_strip::strip_ansi;
 use crate::gateway_approval::GatewayApprovalBinding;
 use crate::tools::command_gate::{CommandGate, GatedText};
 
@@ -292,6 +293,53 @@ impl TerminalHandler {
             .or_else(non_local_terminal_cwd_from_env)
     }
 
+    fn record_foreground_verification(
+        command: &str,
+        workdir: Option<&str>,
+        session_id: Option<&str>,
+        clean_out: Option<&str>,
+        clean_err: Option<&str>,
+        exit_code: i32,
+    ) {
+        let raw_rendered = format_clean_command_output(clean_out, clean_err, exit_code);
+        let session_id = session_id
+            .map(str::to_string)
+            .or_else(|| std::env::var("HERMES_SESSION_KEY").ok());
+        let _ = crate::verification_evidence::record_terminal_result(
+            command,
+            workdir.map(Path::new),
+            session_id.as_deref(),
+            exit_code,
+            &raw_rendered,
+        );
+    }
+
+    fn finalize_command_output(
+        command: &str,
+        workdir: Option<&str>,
+        session_id: Option<&str>,
+        background: bool,
+        output: &CommandOutput,
+    ) -> String {
+        let (clean_out, clean_err) = clean_command_streams(output);
+        if !background && terminal_verification_recording_enabled() {
+            Self::record_foreground_verification(
+                command,
+                workdir,
+                session_id,
+                clean_out.as_deref(),
+                clean_err.as_deref(),
+                output.exit_code,
+            );
+        }
+        format_clean_command_output_for_command(
+            command,
+            clean_out.as_deref(),
+            clean_err.as_deref(),
+            output.exit_code,
+        )
+    }
+
     pub(crate) async fn execute_in(
         &self,
         params: Value,
@@ -316,8 +364,7 @@ impl TerminalHandler {
         // check can we use the directory the desktop showed, never the alias.
         let workdir = self.workdir(&params, approved_folder);
 
-        match self
-            .backend
+        self.backend
             .execute_command_with_stdin(
                 &transform_sudo_command(command),
                 timeout,
@@ -327,25 +374,16 @@ impl TerminalHandler {
                 text("stdin_data"),
             )
             .await
-        {
-            Ok(output) => {
-                let raw_rendered = format_command_output(&output);
-                if !background && terminal_verification_recording_enabled() {
-                    let session_id = text("session_id")
-                        .map(str::to_string)
-                        .or_else(|| std::env::var("HERMES_SESSION_KEY").ok());
-                    let _ = crate::verification_evidence::record_terminal_result(
-                        command,
-                        workdir.as_deref().map(Path::new),
-                        session_id.as_deref(),
-                        output.exit_code,
-                        &raw_rendered,
-                    );
-                }
-                Ok(format_command_output_for_command(command, &output))
-            }
-            Err(e) => Err(ToolError::ExecutionFailed(e.to_string())),
-        }
+            .map(|output| {
+                Self::finalize_command_output(
+                    command,
+                    workdir.as_deref(),
+                    text("session_id"),
+                    background,
+                    &output,
+                )
+            })
+            .map_err(|e| ToolError::ExecutionFailed(e.to_string()))
     }
 }
 
@@ -420,73 +458,91 @@ impl ToolHandler for TerminalHandler {
     }
 }
 
-/// Format command output for display with B4.1 presentation normalization.
-/// Preserves ANSI stripping, secret redaction, stdout/stderr provenance, and exit code,
-/// while skipping normalization when `command` already invokes `rtk`.
-pub(crate) fn format_command_output_for_command(command: &str, output: &CommandOutput) -> String {
-    let already_compressed =
-        crate::tools::terminal_normalizer::is_already_compressed_command(command);
-    let clean_out = (!output.stdout.is_empty())
-        .then(|| redact_terminal_output_text(&strip_ansi(&output.stdout)));
-    let clean_err = (!output.stderr.is_empty())
-        .then(|| redact_terminal_output_text(&strip_ansi(&output.stderr)));
-    let out_lines = clean_out.as_deref().map_or(0, |s| s.lines().count());
-    let err_lines = clean_err.as_deref().map_or(0, |s| s.lines().count());
-    let ((out_head, out_tail), (err_head, err_tail)) =
-        crate::tools::terminal_normalizer::shared_stream_budgets(out_lines, err_lines);
+fn clean_command_streams(output: &CommandOutput) -> (Option<Cow<'_, str>>, Option<Cow<'_, str>>) {
+    let clean_out = (!output.stdout.is_empty()).then(|| strip_and_redact_cow(&output.stdout));
+    let clean_err = (!output.stderr.is_empty()).then(|| strip_and_redact_cow(&output.stderr));
+    (clean_out, clean_err)
+}
+
+fn format_clean_command_output_for_command(
+    command: &str,
+    clean_out: Option<&str>,
+    clean_err: Option<&str>,
+    exit_code: i32,
+) -> String {
+    use crate::tools::terminal_normalizer::{
+        is_already_compressed_command, normalize_terminal_stream_with_budget as normalize,
+        shared_stream_budgets,
+    };
+    let compressed = is_already_compressed_command(command);
+    let out_lines = clean_out.map_or(0, |s| s.lines().count());
+    let err_lines = clean_err.map_or(0, |s| s.lines().count());
+    let ((out_head, out_tail), (err_head, err_tail)) = shared_stream_budgets(out_lines, err_lines);
     let mut result = String::new();
     if let Some(clean) = clean_out {
-        result.push_str(
-            &crate::tools::terminal_normalizer::normalize_terminal_stream_with_budget(
-                &clean,
-                output.exit_code,
-                already_compressed,
-                out_head,
-                out_tail,
-            ),
-        );
+        result.push_str(&normalize(clean, exit_code, compressed, out_head, out_tail));
     }
     if let Some(clean) = clean_err {
         if !result.is_empty() {
             result.push_str("\n--- STDERR ---\n");
         }
-        result.push_str(
-            &crate::tools::terminal_normalizer::normalize_terminal_stream_with_budget(
-                &clean,
-                output.exit_code,
-                already_compressed,
-                err_head,
-                err_tail,
-            ),
-        );
+        result.push_str(&normalize(clean, exit_code, compressed, err_head, err_tail));
     }
-    if output.exit_code != 0 {
-        result.push_str(&format!("\n[exit code: {}]", output.exit_code));
+    if exit_code != 0 {
+        result.push_str(&format!("\n[exit code: {}]", exit_code));
     } else if result.is_empty() {
-        result = format!("[exit code: {}]", output.exit_code);
+        result = format!("[exit code: {}]", exit_code);
     }
     result
 }
 
-/// Format command output for display (raw redacted form, used for verification evidence).
-fn format_command_output(output: &CommandOutput) -> String {
-    let mut result = String::new();
-    if !output.stdout.is_empty() {
-        result.push_str(&redact_terminal_output_text(&strip_ansi(&output.stdout)));
+/// Format command output for display with B4.1 presentation normalization.
+/// Preserves ANSI stripping, secret redaction, stdout/stderr provenance, and exit code,
+/// while skipping normalization when `command` already invokes `rtk`.
+#[cfg(test)]
+pub(crate) fn format_command_output_for_command(command: &str, output: &CommandOutput) -> String {
+    let (clean_out, clean_err) = clean_command_streams(output);
+    format_clean_command_output_for_command(
+        command,
+        clean_out.as_deref(),
+        clean_err.as_deref(),
+        output.exit_code,
+    )
+}
+
+/// Format pre-cleaned command streams (raw redacted form, used for verification evidence).
+fn format_clean_command_output<'a>(
+    clean_out: Option<&'a str>,
+    clean_err: Option<&'a str>,
+    exit_code: i32,
+) -> Cow<'a, str> {
+    if let (0, Some(out), None) = (exit_code, clean_out.filter(|s| !s.is_empty()), clean_err) {
+        return Cow::Borrowed(out);
     }
-    if !output.stderr.is_empty() {
+    let mut result = String::new();
+    if let Some(clean) = clean_out {
+        result.push_str(clean);
+    }
+    if let Some(clean) = clean_err {
         if !result.is_empty() {
             result.push_str("\n--- STDERR ---\n");
         }
-        result.push_str(&redact_terminal_output_text(&strip_ansi(&output.stderr)));
+        result.push_str(clean);
     }
-    if output.exit_code != 0 {
-        result.push_str(&format!("\n[exit code: {}]", output.exit_code));
+    if exit_code != 0 {
+        result.push_str(&format!("\n[exit code: {}]", exit_code));
+    } else if result.is_empty() {
+        result = format!("[exit code: {}]", exit_code);
     }
-    if result.is_empty() {
-        result = format!("[exit code: {}]", output.exit_code);
-    }
-    result
+    Cow::Owned(result)
+}
+
+/// Format command output for display (raw redacted form, used for verification evidence).
+#[cfg(test)]
+fn format_command_output(output: &CommandOutput) -> String {
+    let (clean_out, clean_err) = clean_command_streams(output);
+    format_clean_command_output(clean_out.as_deref(), clean_err.as_deref(), output.exit_code)
+        .into_owned()
 }
 
 fn secret_assignment_regex() -> &'static Regex {
@@ -510,64 +566,304 @@ fn redacted_secret_assignment_regex() -> &'static Regex {
 }
 
 fn terminal_output_contains_unredacted_secret(text: &str) -> bool {
-    let scrubbed = redacted_secret_assignment_regex()
-        .replace_all(text, "")
-        .to_string();
+    let scrubbed = redacted_secret_assignment_regex().replace_all(text, "");
     crate::credential_guard::detect_secrets(&scrubbed).is_some()
 }
 
-pub(crate) fn redact_terminal_output_text(text: &str) -> String {
-    let assigned = secret_assignment_regex()
-        .replace_all(text, "$key=<redacted>")
-        .to_string();
+fn redact_terminal_output_cow(text: &str) -> Cow<'_, str> {
+    let assigned = secret_assignment_regex().replace_all(text, "$key=<redacted>");
     if !terminal_output_contains_unredacted_secret(&assigned) {
         return assigned;
     }
 
-    assigned
-        .split_inclusive('\n')
-        .map(|line| {
-            let (body, newline) = line
-                .strip_suffix('\n')
-                .map(|body| (body, "\n"))
-                .unwrap_or((line, ""));
-            if terminal_output_contains_unredacted_secret(body) {
-                format!("[redacted secret output]{newline}")
-            } else {
-                line.to_string()
-            }
-        })
-        .collect()
+    let mut out = String::with_capacity(assigned.len());
+    for line in assigned.split_inclusive('\n') {
+        let (body, newline) = line
+            .strip_suffix('\n')
+            .map_or((line, ""), |body| (body, "\n"));
+        if terminal_output_contains_unredacted_secret(body) {
+            out.push_str("[redacted secret output]");
+            out.push_str(newline);
+        } else {
+            out.push_str(line);
+        }
+    }
+    Cow::Owned(out)
+}
+
+#[cfg(test)]
+pub(crate) fn redact_terminal_output_text(text: &str) -> String {
+    redact_terminal_output_cow(text).into_owned()
+}
+
+fn strip_and_redact_cow(raw: &str) -> Cow<'_, str> {
+    match strip_ansi(raw) {
+        Cow::Borrowed(clean) => redact_terminal_output_cow(clean),
+        Cow::Owned(stripped) => match redact_terminal_output_cow(&stripped) {
+            Cow::Borrowed(_) => Cow::Owned(stripped),
+            Cow::Owned(redacted) => Cow::Owned(redacted),
+        },
+    }
 }
 
 /// How much of a process's output a report ends with, in bytes.
 const PROCESS_PREVIEW_BYTES: usize = 1_000;
 const PROCESS_WAIT_OUTPUT_BYTES: usize = 2_000;
 
+/// Extra visible bytes kept ahead of `window` before ANSI-stripping and redacting,
+/// giving room for a safe line separator and typical single-line secrets without retry.
+const TAIL_SAFETY_MARGIN_BYTES: usize = 2_048;
+
+fn skip_csi_body(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && (0x30..=0x3f).contains(&bytes[i]) {
+        i += 1;
+    }
+    while i < bytes.len() && (0x20..=0x2f).contains(&bytes[i]) {
+        i += 1;
+    }
+    if bytes.get(i).is_some_and(|&b| (0x40..=0x7e).contains(&b)) {
+        i + 1
+    } else {
+        i
+    }
+}
+
+fn skip_ansi_string_body(bytes: &[u8], mut i: usize, allow_bel: bool) -> usize {
+    while i < bytes.len() {
+        match bytes[i] {
+            0x07 if allow_bel => return i + 1,
+            0x1b => {
+                return if bytes.get(i + 1) == Some(&b'\\') {
+                    i + 2
+                } else {
+                    i
+                };
+            }
+            0xc2 if bytes.get(i + 1) == Some(&0x9c) => return i + 2,
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+fn skip_esc_sequence(bytes: &[u8], start: usize) -> usize {
+    match bytes.get(start + 1).copied() {
+        Some(b'[') => skip_csi_body(bytes, start + 2),
+        Some(b']') => skip_ansi_string_body(bytes, start + 2, true),
+        Some(b'P' | b'X' | b'^' | b'_') => skip_ansi_string_body(bytes, start + 2, false),
+        Some(_) => start + 2,
+        None => start + 1,
+    }
+}
+
+fn skip_c1_sequence(bytes: &[u8], start: usize) -> usize {
+    match bytes[start + 1] {
+        0x9b => skip_csi_body(bytes, start + 2),
+        0x9d => skip_ansi_string_body(bytes, start + 2, true),
+        0x90 | 0x98 | 0x9e | 0x9f => skip_ansi_string_body(bytes, start + 2, false),
+        _ => start + 2,
+    }
+}
+
+fn count_visible_line_bytes(line: &[u8]) -> usize {
+    if !line.contains(&0x1b) && !line.contains(&0xc2) {
+        return line.len();
+    }
+    let mut visible = 0usize;
+    let mut i = 0;
+    while i < line.len() {
+        if line[i] == 0x1b {
+            i = skip_esc_sequence(line, i);
+        } else if line[i] == 0xc2 && line.get(i + 1).is_some_and(|&b| (0x80..=0x9f).contains(&b)) {
+            i = skip_c1_sequence(line, i);
+        } else {
+            visible += 1;
+            i += 1;
+        }
+    }
+    visible
+}
+
+/// Updates whether the suffix starting at `line` is guaranteed free of an
+/// unopened OSC/DCS/SOS/PM/APC terminator (`BEL`, `ESC \`, or 8-bit `ST`).
+fn update_tail_ansi_safety(line: &[u8], tail_safe: bool) -> bool {
+    let mut i = 0;
+    while i < line.len() {
+        match line[i] {
+            0x07 => return false,
+            0x1b => return line.get(i + 1) != Some(&b'\\'),
+            0xc2 if line.get(i + 1) == Some(&0x9c) => return false,
+            _ => i += 1,
+        }
+    }
+    tail_safe
+}
+
+/// Walks backward line by line from EOF to find an ANSI-safe `\n` boundary
+/// retaining at least `target_visible` visible bytes and at least two non-empty lines.
+fn find_tail_cut(raw: &str, target_visible: usize) -> Option<(usize, usize)> {
+    let bytes = raw.as_bytes();
+    let mut end = bytes.len();
+    let mut visible = 0usize;
+    let mut non_empty_lines = 0usize;
+    let mut tail_safe = true;
+    while end > 0 {
+        let line_start = bytes[..end]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |nl| nl + 1);
+        let line = &bytes[line_start..end];
+        let newline_byte = usize::from(end < bytes.len());
+        visible = visible
+            .saturating_add(count_visible_line_bytes(line))
+            .saturating_add(newline_byte);
+        tail_safe = update_tail_ansi_safety(line, tail_safe);
+        if !line.is_empty() {
+            non_empty_lines += 1;
+        }
+        if line_start == 0 {
+            return None;
+        }
+        if visible >= target_visible && non_empty_lines >= 2 && tail_safe {
+            return Some((line_start, visible));
+        }
+        end = line_start - 1;
+    }
+    None
+}
+
+fn contains_pem_key_marker(text: &str) -> bool {
+    const NEEDLE: &[u8] = b"private key";
+    text.as_bytes()
+        .windows(NEEDLE.len())
+        .any(|window| window.eq_ignore_ascii_case(NEEDLE))
+}
+
+fn next_non_ws_char(text: &str, from: usize) -> (usize, Option<char>) {
+    text[from..]
+        .char_indices()
+        .find(|(_, ch)| !ch.is_whitespace())
+        .map_or((text.len(), None), |(rel, ch)| (from + rel, Some(ch)))
+}
+
+/// Returns the first `\n`-terminated boundary inside `stripped` that cannot sit
+/// inside a multi-line `KEY \s*=\s* VALUE` secret assignment from either side.
+fn find_safe_redaction_boundary(stripped: &str) -> Option<usize> {
+    let mut saw_non_ws = false;
+    let mut last_non_ws = '\0';
+    let mut next_non_ws_pos = 0usize;
+    let mut next_non_ws_ch: Option<char> = None;
+    for (idx, ch) in stripped.char_indices() {
+        if ch != '\n' {
+            if !ch.is_whitespace() {
+                saw_non_ws = true;
+                last_non_ws = ch;
+            }
+            continue;
+        }
+        if !saw_non_ws || last_non_ws == '=' {
+            continue;
+        }
+        let next = idx + 1;
+        if next_non_ws_pos < next {
+            (next_non_ws_pos, next_non_ws_ch) = next_non_ws_char(stripped, next);
+        }
+        if next_non_ws_ch != Some('=') {
+            return Some(next);
+        }
+    }
+    None
+}
+
+fn trim_to_tail_window(text: &mut String, window: usize) {
+    let start = text.ceil_char_boundary(text.len().saturating_sub(window));
+    text.drain(..start);
+}
+
+fn into_tail_window(text: Cow<'_, str>, window: usize) -> String {
+    match text {
+        Cow::Borrowed(s) => {
+            let start = s.ceil_char_boundary(s.len().saturating_sub(window));
+            s[start..].to_owned()
+        }
+        Cow::Owned(mut s) => {
+            trim_to_tail_window(&mut s, window);
+            s
+        }
+    }
+}
+
+fn try_presliced_output_tail(raw: &str, window: usize) -> Option<String> {
+    let limit = raw.len() / 2;
+    let mut target_visible = window.saturating_add(TAIL_SAFETY_MARGIN_BYTES);
+    while target_visible < limit {
+        let (cut, visible) = find_tail_cut(raw, target_visible)?;
+        let stripped = strip_ansi(&raw[cut..]);
+        if contains_pem_key_marker(&stripped) {
+            return None;
+        }
+        if let Some(sep) = find_safe_redaction_boundary(&stripped) {
+            let redacted = redact_terminal_output_cow(&stripped[sep..]);
+            if redacted.len() >= window {
+                return Some(into_tail_window(redacted, window));
+            }
+        }
+        target_visible = visible
+            .saturating_add(1)
+            .max(target_visible)
+            .saturating_mul(2);
+    }
+    None
+}
+
+fn sanitize_output_tail(text: &mut String, window: usize) {
+    if window == 0 {
+        text.clear();
+        return;
+    }
+    if let Some(tail) = try_presliced_output_tail(text, window) {
+        *text = tail;
+        return;
+    }
+    match strip_and_redact_cow(text) {
+        Cow::Borrowed(_) => trim_to_tail_window(text, window),
+        Cow::Owned(mut clean) => {
+            trim_to_tail_window(&mut clean, window);
+            *text = clean;
+        }
+    }
+}
+
+fn sanitize_process_report_value(value: &mut Value, window: usize) {
+    match value {
+        Value::String(text) => {
+            if let Cow::Owned(clean) = strip_and_redact_cow(text) {
+                *text = clean;
+            }
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| sanitize_process_report_value(item, window)),
+        Value::Object(fields) => {
+            for (key, field) in fields {
+                if let ("output" | "output_preview", Value::String(text)) =
+                    (key.as_str(), &mut *field)
+                {
+                    sanitize_output_tail(text, window);
+                } else {
+                    sanitize_process_report_value(field, window);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// A background process report as the model sees it: escape sequences stripped and secrets
 /// redacted in every string, as in foreground output, then output cut to its last `window` bytes.
 /// Redaction comes first, as the rest of a cut secret would not be recognised.
 pub(super) fn process_output_for_model(mut report: Value, window: usize) -> String {
-    fn redact(value: &mut Value, window: usize) {
-        match value {
-            Value::String(text) => *text = redact_terminal_output_text(text),
-            Value::Array(items) => items.iter_mut().for_each(|item| redact(item, window)),
-            Value::Object(fields) => {
-                for (key, field) in fields {
-                    redact(field, window);
-                    if let ("output" | "output_preview", Value::String(text)) =
-                        (key.as_str(), field)
-                    {
-                        let start = text.ceil_char_boundary(text.len().saturating_sub(window));
-                        text.drain(..start);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    strip_ansi_in_value(&mut report);
-    redact(&mut report, window);
+    sanitize_process_report_value(&mut report, window);
     report.to_string()
 }
 
@@ -958,19 +1254,19 @@ mod tests {
         assert_eq!(shown(usize::MAX)["output"], "API_KEY=<redacted>");
     }
 
-    struct EnvGuard {
+    pub(super) struct EnvGuard {
         key: &'static str,
         old: Option<String>,
     }
 
     impl EnvGuard {
-        fn remove(key: &'static str) -> Self {
+        pub(super) fn remove(key: &'static str) -> Self {
             let old = std::env::var(key).ok();
             std::env::remove_var(key);
             Self { key, old }
         }
 
-        fn set(key: &'static str, value: &str) -> Self {
+        pub(super) fn set(key: &'static str, value: &str) -> Self {
             let old = std::env::var(key).ok();
             std::env::set_var(key, value);
             Self { key, old }
@@ -987,7 +1283,7 @@ mod tests {
         }
     }
 
-    fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
+    pub(super) fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1886,3 +2182,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "terminal_output_window_tests.rs"]
+mod output_window_tests;
