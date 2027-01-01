@@ -135,38 +135,13 @@ pub(in crate::tui) fn render_messages(
         }
     }
 
-    let stream_active = !state.stream_buffer.is_empty();
-    let has_history_lines = !state.transcript_cache.lines.is_empty();
-    let stream_len = state.stream_buffer.len();
-    let stream_fp = if stream_active {
-        stream_buffer_fingerprint(&state.stream_buffer)
-    } else {
-        0
-    };
-    let stream_dirty = state.transcript_cache.stream_width != wrap_width
-        || state.transcript_cache.stream_active != stream_active
-        || state.transcript_cache.stream_has_history != has_history_lines
-        || state.transcript_cache.stream_len != stream_len
-        || state.transcript_cache.stream_fingerprint != stream_fp;
-
-    if stream_dirty {
-        state.transcript_cache.stream_lines = if stream_active || !has_history_lines {
-            build_stream_or_placeholder_lines(
-                &state.stream_buffer,
-                has_history_lines,
-                styles,
-                colors,
-                wrap_width,
-            )
-        } else {
-            Vec::new()
-        };
-        state.transcript_cache.stream_width = wrap_width;
-        state.transcript_cache.stream_active = stream_active;
-        state.transcript_cache.stream_has_history = has_history_lines;
-        state.transcript_cache.stream_len = stream_len;
-        state.transcript_cache.stream_fingerprint = stream_fp;
-    }
+    sync_stream_cache(
+        &mut state.transcript_cache,
+        &state.stream_buffer,
+        styles,
+        colors,
+        wrap_width,
+    );
 
     let history_len = state.transcript_cache.lines.len();
     let total_visual_rows = history_len + state.transcript_cache.stream_lines.len();
@@ -206,7 +181,7 @@ pub(in crate::tui) fn render_messages(
         shown.extend(
             state.transcript_cache.lines[top_visual_row..hist_end]
                 .iter()
-                .cloned(),
+                .map(borrow_line),
         );
     }
     if end_visual_row > history_len {
@@ -215,7 +190,7 @@ pub(in crate::tui) fn render_messages(
         shown.extend(
             state.transcript_cache.stream_lines[stream_start..stream_end]
                 .iter()
-                .cloned(),
+                .map(borrow_line),
         );
     }
 
@@ -255,6 +230,122 @@ pub(in crate::tui) fn render_messages(
                     .bg(colors.background),
             );
         frame.render_stateful_widget(scrollbar, scrollbar_area, &mut scrollbar_state);
+    }
+}
+
+struct StreamCacheKey {
+    width: u16,
+    active: bool,
+    has_history: bool,
+    len: usize,
+    fingerprint: u64,
+    style_fingerprint: u64,
+    strict_gate: bool,
+}
+
+impl StreamCacheKey {
+    fn for_buffer(
+        stream_buffer: &str,
+        has_history: bool,
+        styles: &crate::theme::ResolvedStyles,
+        colors: &crate::theme::RatatuiColors,
+        width: u16,
+    ) -> Self {
+        let active = !stream_buffer.is_empty();
+        let strict_gate = active && strict_default_language_output_enabled();
+        Self {
+            width,
+            active,
+            has_history,
+            len: stream_buffer.len(),
+            fingerprint: if active {
+                stream_buffer_fingerprint(stream_buffer)
+            } else {
+                0
+            },
+            style_fingerprint: stream_render_style_fingerprint(
+                styles,
+                colors,
+                width,
+                has_history,
+                strict_gate,
+            ),
+            strict_gate,
+        }
+    }
+
+    fn matches(&self, cache: &TranscriptCache) -> bool {
+        cache.stream_width == self.width
+            && cache.stream_active == self.active
+            && cache.stream_has_history == self.has_history
+            && cache.stream_len == self.len
+            && cache.stream_fingerprint == self.fingerprint
+            && cache.stream_style_fingerprint == self.style_fingerprint
+    }
+
+    fn store(&self, cache: &mut TranscriptCache) {
+        cache.stream_width = self.width;
+        cache.stream_active = self.active;
+        cache.stream_has_history = self.has_history;
+        cache.stream_len = self.len;
+        cache.stream_fingerprint = self.fingerprint;
+        cache.stream_style_fingerprint = self.style_fingerprint;
+    }
+}
+
+fn sync_stream_cache(
+    cache: &mut TranscriptCache,
+    stream_buffer: &str,
+    styles: &crate::theme::ResolvedStyles,
+    colors: &crate::theme::RatatuiColors,
+    wrap_width: u16,
+) {
+    let key = StreamCacheKey::for_buffer(
+        stream_buffer,
+        !cache.lines.is_empty(),
+        styles,
+        colors,
+        wrap_width,
+    );
+    if key.matches(cache) {
+        return;
+    }
+    if key.active {
+        let ctx = StreamRenderContext {
+            styles,
+            colors,
+            content_width: key.width,
+            has_history_lines: key.has_history,
+            strict_gate: key.strict_gate,
+            style_fp: key.style_fingerprint,
+        };
+        update_streaming_lines(
+            &mut cache.stream_render,
+            &mut cache.stream_lines,
+            stream_buffer,
+            &ctx,
+        );
+    } else {
+        cache.stream_render.reset();
+        cache.stream_lines = if key.has_history {
+            Vec::new()
+        } else {
+            build_stream_or_placeholder_lines("", false, styles, colors, key.width)
+        };
+    }
+    key.store(cache);
+}
+
+fn borrow_line<'a>(line: &'a Line<'static>) -> Line<'a> {
+    let spans: Vec<Span<'a>> = line
+        .spans
+        .iter()
+        .map(|span| Span::styled(span.content.as_ref(), span.style))
+        .collect();
+    Line {
+        style: line.style,
+        alignment: line.alignment,
+        spans,
     }
 }
 
