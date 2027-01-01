@@ -144,14 +144,15 @@ fn terminal_requirements_report_uncached() -> TerminalRequirementReport {
         "ssh" => check_ssh_requirements(),
         "modal" => check_modal_requirements(),
         "daytona" => check_daytona_requirements(),
+        "chronovm" => check_chronovm_requirements(),
         "vercel_sandbox" => TerminalRequirementReport::unavailable(
             "vercel_sandbox",
-            "Vercel Sandbox is not available in the Rust terminal runtime; choose local, docker, ssh, daytona, modal, or singularity.",
+            "Vercel Sandbox is not available in the Rust terminal runtime; choose local, docker, ssh, daytona, modal, singularity, or chronovm.",
         ),
         other => TerminalRequirementReport::unavailable(
             other,
             format!(
-                "Unknown TERMINAL_ENV '{other}'. Use one of: local, docker, singularity, modal, daytona, ssh."
+                "Unknown TERMINAL_ENV '{other}'. Use one of: local, docker, singularity, modal, daytona, chronovm, ssh."
             ),
         ),
     }
@@ -164,6 +165,7 @@ fn requirement_fingerprint() -> String {
         "TERMINAL_SSH_HOST",
         "TERMINAL_SSH_USER",
         "DAYTONA_API_KEY",
+        "CHRONOVM_API_KEY",
         "MODAL_TOKEN_ID",
         "MODAL_TOKEN_SECRET",
         "HOME",
@@ -287,6 +289,17 @@ fn check_daytona_requirements() -> TerminalRequirementReport {
         TerminalRequirementReport::unavailable(
             "daytona",
             "Daytona backend selected but DAYTONA_API_KEY is not set.",
+        )
+    }
+}
+
+fn check_chronovm_requirements() -> TerminalRequirementReport {
+    if env_nonempty("CHRONOVM_API_KEY").is_some() {
+        TerminalRequirementReport::ok("chronovm")
+    } else {
+        TerminalRequirementReport::unavailable(
+            "chronovm",
+            "ChronoVM backend selected but CHRONOVM_API_KEY is not set.",
         )
     }
 }

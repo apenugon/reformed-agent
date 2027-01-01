@@ -11,6 +11,7 @@ default = []
 docker = []
 ssh = []
 daytona = []
+chronovm = []
 modal = []
 singularity = []
 

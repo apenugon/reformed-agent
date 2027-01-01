@@ -6,8 +6,8 @@
 //! Terminal backend systems and environment management for Hermes Agent.
 //!
 //! This crate provides multiple backends for executing commands and managing
-//! files in different environments (local, Docker, SSH, Daytona, Modal,
-//! Singularity). The [`BackendManager`] orchestrates which backend is active
+//! files in different environments (local, Docker, SSH, Daytona, ChronoVM,
+//! Modal, Singularity). The [`BackendManager`] orchestrates which backend is active
 //! and allows runtime switching.
 //!
 //! ## Training / benchmarks (planned)
@@ -26,6 +26,9 @@ pub mod ssh;
 
 #[cfg(feature = "daytona")]
 pub mod daytona;
+
+#[cfg(feature = "chronovm")]
+pub mod chronovm;
 
 #[cfg(feature = "modal")]
 mod modal_http;
