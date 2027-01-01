@@ -241,7 +241,10 @@ async fn executes_attached_sandbox_for_nested_and_flat_exit_codes_and_rejects_mi
     }
     let first_body: Value = serde_json::from_slice(&reqs[0].body).unwrap();
     assert_eq!(first_body["timeout_secs"], 9);
-    assert_eq!(first_body["command"], "cd /workspace && echo nested");
+    assert_eq!(
+        first_body["command"],
+        "cd /workspace || exit $?\necho nested"
+    );
 }
 
 #[tokio::test]
@@ -377,6 +380,8 @@ async fn paged_reads_select_in_sandbox_preserve_failures_and_ignore_outside_inva
 
     let missing_path = dir.path().join("does-not-exist.txt");
     let out_path = dir.path().join("sub").join("written.txt");
+    let missing_dir = dir.path().join("no-such-workdir");
+    let touched_marker = dir.path().join("should-not-exist");
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     // Small max_output_size proves the full >40 KiB file was never transferred.
@@ -384,7 +389,7 @@ async fn paged_reads_select_in_sandbox_preserve_failures_and_ignore_outside_inva
 
     let server = tokio::spawn(async move {
         let mut sizes = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..9 {
             let (_req, len) = respond_by_running_sh(&listener).await;
             sizes.push(len);
         }
@@ -427,7 +432,7 @@ async fn paged_reads_select_in_sandbox_preserve_failures_and_ignore_outside_inva
     assert!(matches!(bad_utf8, AgentError::Io(_)));
     assert!(bad_utf8.to_string().contains("UTF-8"));
 
-    // 6-8. write_file + file_exists (present & missing).
+    // 6-8. Atomic write_file + file_exists (present & missing).
     backend
         .write_file(out_path.to_str().unwrap(), "hello 'world'\n")
         .await
@@ -444,6 +449,20 @@ async fn paged_reads_select_in_sandbox_preserve_failures_and_ignore_outside_inva
         .file_exists(missing_path.to_str().unwrap())
         .await
         .unwrap());
+
+    // 9. Failed workdir cd must abort before running compound commands (`;`).
+    let bad_cd = backend
+        .execute_command(
+            &format!("echo ready; touch {}", touched_marker.display()),
+            None,
+            Some(missing_dir.to_str().unwrap()),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_ne!(bad_cd.exit_code, 0);
+    assert!(!touched_marker.exists(), "command ran after failed cd");
 
     let sizes = server.await.unwrap();
     assert!(
@@ -472,11 +491,11 @@ async fn rejects_unsupported_background_pty_and_bad_config_without_local_fallbac
     assert!(matches!(pty_err, AgentError::Config(_)), "{pty_err:?}");
     assert!(pty_err.to_string().contains("pty"));
 
-    // Missing sandbox ID fails clearly without running locally.
+    // Missing sandbox ID fails clearly without reading host env or contacting the network.
     let no_id = ChronoVmBackend::new(
-        Some("https://chronovm.com".into()),
+        Some("http://127.0.0.1:1".into()),
         Some("cvm_super_secret_token".into()),
-        None,
+        Some(String::new()),
         10,
         1024,
     );

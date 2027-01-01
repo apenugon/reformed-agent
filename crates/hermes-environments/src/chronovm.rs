@@ -59,7 +59,7 @@ pub struct ChronoVmBackend {
     api_key: Option<String>,
     default_timeout: u64,
     max_output_size: usize,
-    client: Client,
+    client: Result<Client, String>,
 }
 
 impl fmt::Debug for ChronoVmBackend {
@@ -85,23 +85,27 @@ impl ChronoVmBackend {
         default_timeout: u64,
         max_output_size: usize,
     ) -> Self {
-        let base_url_raw = non_empty_or_env(base_url, "CHRONOVM_BASE_URL")
+        let base_url_raw = explicit_or_env(base_url, "CHRONOVM_BASE_URL")
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned());
-        let sandbox_id_raw = non_empty_or_env(sandbox_id, "CHRONOVM_SANDBOX_ID");
+        let sandbox_id_raw = explicit_or_env(sandbox_id, "CHRONOVM_SANDBOX_ID");
 
         Self {
             exec_url: build_exec_url(&base_url_raw, sandbox_id_raw.as_deref()),
-            api_key: non_empty_or_env(api_key, "CHRONOVM_API_KEY"),
+            api_key: explicit_or_env(api_key, "CHRONOVM_API_KEY"),
             default_timeout,
             max_output_size,
             client: Client::builder()
                 .redirect(Policy::none())
                 .build()
-                .expect("initialise ChronoVM HTTP client"),
+                .map_err(|_| "Failed to initialise ChronoVM HTTP client".to_owned()),
         }
     }
 
     fn exec_request(&self, timeout_secs: u64) -> Result<RequestBuilder, AgentError> {
+        let client = self
+            .client
+            .as_ref()
+            .map_err(|message| AgentError::Config(message.clone()))?;
         let url = self
             .exec_url
             .as_ref()
@@ -112,8 +116,7 @@ impl ChronoVmBackend {
             .as_deref()
             .filter(|key| !key.trim().is_empty())
             .ok_or_else(|| AgentError::Config("CHRONOVM_API_KEY is required".into()))?;
-        Ok(self
-            .client
+        Ok(client
             .request(Method::POST, url)
             .bearer_auth(api_key)
             .timeout(Duration::from_secs(timeout_secs.max(1))))
@@ -148,10 +151,13 @@ impl ChronoVmBackend {
     }
 }
 
-fn non_empty_or_env(explicit: Option<String>, env_var: &str) -> Option<String> {
-    explicit
-        .or_else(|| std::env::var(env_var).ok())
-        .filter(|v| !v.trim().is_empty())
+/// Uses an explicit value if `Some` (without falling back to the environment
+/// when explicitly empty), or reads `env_var` when `None`.
+fn explicit_or_env(explicit: Option<String>, env_var: &str) -> Option<String> {
+    match explicit {
+        Some(v) => (!v.trim().is_empty()).then_some(v),
+        None => std::env::var(env_var).ok().filter(|v| !v.trim().is_empty()),
+    }
 }
 
 fn is_loopback_host(url: &Url) -> bool {
@@ -223,7 +229,7 @@ fn paged_read_command(path: &str, offset: Option<u64>, limit: Option<u64>) -> St
         return format!("[ ! -d {quoted} ] && head -c 0 {quoted}");
     }
     if offset.is_none() && limit.is_none() {
-        return format!("[ ! -d {quoted} ] && base64 -w0 {quoted}");
+        return format!("[ ! -d {quoted} ] && base64 {quoted}");
     }
     let start = offset.unwrap_or(0).saturating_add(1);
     let range = match limit {
@@ -232,7 +238,7 @@ fn paged_read_command(path: &str, offset: Option<u64>, limit: Option<u64>) -> St
     };
     format!(
         "[ ! -d {quoted} ] && tmp=$(mktemp) && trap 'rm -f -- \"$tmp\"' EXIT && \
-         sed -n '{range}' {quoted} > \"$tmp\" && base64 -w0 \"$tmp\""
+         sed -n '{range}' {quoted} > \"$tmp\" && base64 \"$tmp\""
     )
 }
 
@@ -359,7 +365,7 @@ impl TerminalBackend for ChronoVmBackend {
 
         let timeout_secs = timeout.unwrap_or(self.default_timeout).max(1);
         let full_command = match workdir.map(str::trim).filter(|d| !d.is_empty()) {
-            Some(dir) => format!("cd {} && {command}", shell::quote_path(dir)),
+            Some(dir) => format!("cd {} || exit $?\n{command}", shell::quote_path(dir)),
             None => command.to_owned(),
         };
 
@@ -399,10 +405,13 @@ impl TerminalBackend for ChronoVmBackend {
 
     async fn write_file(&self, path: &str, content: &str) -> Result<(), AgentError> {
         let encoded = BASE64.encode(content.as_bytes());
-        let parent = shell::quote_path(parent_dir(path));
+        let parent_raw = parent_dir(path);
+        let parent = shell::quote_path(parent_raw);
+        let tmp_template = shell::quote_path(&format!("{parent_raw}/.chronovm-tmp.XXXXXX"));
         let target = shell::quote_path(path);
         let cmd = format!(
-            "mkdir -p {parent} && printf '%s' {} | base64 -d > {target}",
+            "mkdir -p {parent} && tmp=$(mktemp {tmp_template}) && trap 'rm -f -- \"$tmp\"' EXIT && \
+             printf '%s' {} | base64 -d > \"$tmp\" && mv -f -- \"$tmp\" {target}",
             shell::quote(&encoded),
         );
         let output = self.exec_raw(&cmd, self.default_timeout.max(1)).await?;
