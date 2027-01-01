@@ -481,8 +481,7 @@ impl SessionPersistence {
         &self,
         write: impl FnOnce(&SessionImport<'_>) -> Result<T, AgentError>,
     ) -> Result<T, AgentError> {
-        self.with_ensured_db(|pooled| {
-            pooled.clear_watermarks();
+        let result = self.with_ensured_db(|pooled| {
             let tx = pooled
                 .conn
                 .transaction()
@@ -491,7 +490,10 @@ impl SessionPersistence {
             tx.commit()
                 .map_err(|e| AgentError::Io(format!("Failed to commit import transaction: {e}")))?;
             Ok(written)
-        })
+        });
+        // Release the pooled file handle so Windows callers can rename or publish `db_path()`.
+        *self.lock_pool() = None;
+        result
     }
 
     fn prepare_update_session_model(

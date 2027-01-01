@@ -74,16 +74,16 @@ fn byte_estimators_reflect_json_and_every_message_field() {
 
     let mut with_call = base;
     with_call.tool_calls = Some(vec![ToolCall {
-        id: "id".into(),
+        id: "id1".into(),
         function: FunctionCall {
-            name: "fn".into(),
-            arguments: "{}".into(),
+            name: "func".into(),
+            arguments: "{a:1}".into(),
         },
         extra_content: Some(json!("ok")),
     }]);
     assert_eq!(
         PersistedMessage::message_approx_bytes(&with_call),
-        base_bytes + std::mem::size_of::<ToolCall>() + 2 + 2 + 2 + 26
+        base_bytes + std::mem::size_of::<ToolCall>() + 3 + 4 + 5 + 26
     );
 }
 
@@ -219,6 +219,7 @@ fn pooled_db_auxiliary_paths_clear_watermarks_cleanly() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionPersistence::new(tmp.path());
     assert!((1..=2).contains(&store.fts_index_count().unwrap()));
+    assert!((1..=2).contains(&store.optimize_fts().unwrap()));
 
     store
         .persist_session(
@@ -246,6 +247,19 @@ fn pooled_db_auxiliary_paths_clear_watermarks_cleanly() {
         .as_ref()
         .is_some_and(|p| p.watermarks.is_empty()));
     assert_eq!(store.load_session("rec").unwrap().len(), 2);
+
+    // Dropping FTS tables on the pooled handle exercises the 0-index count/optimize return value.
+    store
+        .lock_pool()
+        .as_mut()
+        .unwrap()
+        .conn
+        .execute_batch(
+            "DROP TABLE IF EXISTS messages_fts; DROP TABLE IF EXISTS messages_fts_trigram;",
+        )
+        .unwrap();
+    assert_eq!(store.fts_index_count().unwrap(), 0);
+    assert_eq!(store.optimize_fts().unwrap(), 0);
 }
 
 #[test]

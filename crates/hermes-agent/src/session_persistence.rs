@@ -312,7 +312,9 @@ impl PooledDb {
             })
             .flatten()
         {
+            let before = self.watermarks.len();
             self.remove_watermark(&oldest_key);
+            debug_assert!(self.watermarks.len() < before);
         }
     }
 

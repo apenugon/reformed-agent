@@ -345,6 +345,10 @@ fn delete_vacuum_and_import_clear_cached_watermarks() {
 
     persist_simple(&store, "pre-imp", &[Message::user("x")]);
     import_one_session(&store, "imp-1");
-    assert_watermarks_cleared(&store, "after import_sessions");
+    assert!(store.lock_pool().is_none(), "import_sessions releases pool");
     assert_eq!(store.load_session("imp-1").unwrap().len(), 1);
+    import_one_session(&store, "imp-2");
+    let moved = tmp.path().join("published.db");
+    std::fs::rename(store.db_path(), &moved).unwrap();
+    assert!(moved.is_file());
 }
