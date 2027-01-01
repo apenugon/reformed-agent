@@ -46,6 +46,11 @@ const DISK_FALLBACK_REMAINING: Duration = Duration::from_secs(300);
 /// HTTP timeout for the network fetch. Python uses `timeout=15`.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Negative-cache cooldown after a failed network fetch when no fresh cached
+/// registry is available, avoiding repeated 15 s timeout storms across
+/// sequential provider lookups. Always bypassed when `force_refresh == true`.
+const FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
+
 /// Substring/regex patterns that indicate non-agentic / noise models —
 /// TTS, embedding, dated previews, image-only, etc. Verbatim port of
 /// `_NOISE_PATTERNS` in `agent/models_dev.py`.
@@ -77,6 +82,9 @@ struct CacheState {
     /// When the cache "should expire" — overrideable so disk-fallback can
     /// look almost-stale.
     expires_at: Option<Instant>,
+    /// Deadline until which non-forced fetches short-circuit after a failed
+    /// network refresh.
+    failure_cooldown_until: Option<Instant>,
 }
 
 impl Default for CacheState {
@@ -85,6 +93,7 @@ impl Default for CacheState {
             data: empty_registry(),
             last_refresh: None,
             expires_at: None,
+            failure_cooldown_until: None,
         }
     }
 }
@@ -99,6 +108,11 @@ impl CacheState {
 
     fn is_populated(&self) -> bool {
         self.data.as_object().is_some_and(|m| !m.is_empty())
+    }
+
+    fn in_failure_cooldown(&self) -> bool {
+        self.failure_cooldown_until
+            .is_some_and(|until| Instant::now() < until)
     }
 }
 
@@ -126,6 +140,7 @@ pub struct ModelsDevClient {
     cache_path: PathBuf,
     http: reqwest::Client,
     state: RwLock<CacheState>,
+    failure_cooldown: Duration,
 }
 
 impl ModelsDevClient {
@@ -141,6 +156,7 @@ impl ModelsDevClient {
             cache_path: cache_path.into(),
             http,
             state: RwLock::new(CacheState::default()),
+            failure_cooldown: FAILURE_COOLDOWN,
         }
     }
 
@@ -170,6 +186,12 @@ impl ModelsDevClient {
         let now = Instant::now();
         state.last_refresh = Some(now);
         state.expires_at = Some(now + ttl);
+        state.failure_cooldown_until = None;
+    }
+
+    fn record_fetch_failure(&self) {
+        let mut state = self.state.write_or_recover();
+        state.failure_cooldown_until = Some(Instant::now() + self.failure_cooldown);
     }
 
     async fn fetch_remote(&self) -> Option<Value> {
@@ -200,14 +222,15 @@ impl ModelsDevClient {
     // ---------- core fetch ----------
 
     /// Fetch the full registry. Resolution order:
-    /// 1. Fresh in-memory cache (within [`CACHE_TTL`]).
+    /// 1. Fresh in-memory cache (within [`CACHE_TTL`]) or active negative-cache
+    ///    cooldown (unless `force_refresh` is `true`).
     /// 2. Network fetch (`base_url`); persist to disk on success.
     /// 3. Disk cache (treated as expiring in [`DISK_FALLBACK_REMAINING`]).
-    /// 4. Empty object (caller decides how to handle).
+    /// 4. Record failure cooldown and return the existing snapshot (or empty object).
     pub async fn fetch(&self, force_refresh: bool) -> Value {
         if !force_refresh {
             let state = self.state.read_or_recover();
-            if state.is_fresh() && state.is_populated() {
+            if (state.is_fresh() && state.is_populated()) || state.in_failure_cooldown() {
                 return (*state.data).clone();
             }
         }
@@ -230,6 +253,7 @@ impl ModelsDevClient {
             }
         }
 
+        self.record_fetch_failure();
         self.snapshot()
     }
 

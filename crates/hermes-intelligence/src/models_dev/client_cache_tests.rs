@@ -233,3 +233,125 @@ async fn fetch_persists_valid_network_payload_to_disk_cache() {
     );
     assert_eq!(cache::load(&cache_path), Some(payload_val));
 }
+
+async fn spawn_toggle_models_server(
+    succeed: Arc<std::sync::atomic::AtomicBool>,
+    hits: Arc<std::sync::atomic::AtomicUsize>,
+    payload: String,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut raw = Vec::new();
+            let mut req_buf = [0u8; 512];
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut req_buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&req_buf[..n]);
+            }
+            hits.fetch_add(1, Ordering::SeqCst);
+            let resp = if succeed.load(Ordering::SeqCst) {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                )
+            } else {
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            };
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+    (format!("http://{addr}/api.json"), task)
+}
+
+#[tokio::test]
+async fn negative_cache_cooldown_coalesces_offline_storms_and_force_refresh_bypasses() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let succeed = Arc::new(AtomicBool::new(false));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let payload_val = sample_catalog(320_000);
+    let (url, server) = spawn_toggle_models_server(
+        Arc::clone(&succeed),
+        Arc::clone(&hits),
+        payload_val.to_string(),
+    )
+    .await;
+
+    let mut client = ModelsDevClient::new(url, dir.path().join("missing.json"));
+    client.http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .expect("http");
+
+    // 17 sequential non-forced fetches during failure must only touch network once.
+    for _ in 0..17 {
+        assert_eq!(client.fetch(false).await, json!({}));
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Server recovers; `force_refresh = true` strictly bypasses cooldown and heals cache.
+    succeed.store(true, Ordering::SeqCst);
+    assert_eq!(client.fetch(true).await, payload_val);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert!(client
+        .state
+        .read_or_recover()
+        .failure_cooldown_until
+        .is_none());
+
+    // Subsequent non-forced fetch uses the freshly populated in-memory cache (0 new hits).
+    assert_eq!(client.fetch(false).await, payload_val);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn negative_cache_cooldown_expires_and_preserves_stale_populated_snapshot() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let succeed = Arc::new(AtomicBool::new(false));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let stale_val = sample_catalog(128_000);
+    let fresh_val = sample_catalog(512_000);
+    let (url, server) = spawn_toggle_models_server(
+        Arc::clone(&succeed),
+        Arc::clone(&hits),
+        fresh_val.to_string(),
+    )
+    .await;
+
+    let mut client = ModelsDevClient::new(url, dir.path().join("cache.json"));
+    client.http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .expect("http");
+    client.failure_cooldown = Duration::from_millis(40);
+    client.seed_cache(stale_val.clone());
+    // Force cache expiry so the next fetch attempts network refresh.
+    client.state.write_or_recover().expires_at = Some(Instant::now() - Duration::from_secs(1));
+
+    // First stale refresh fails -> keeps stale snapshot and arms cooldown.
+    assert_eq!(client.fetch(false).await, stale_val);
+    assert_eq!(client.fetch(false).await, stale_val);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // After cooldown expires, non-forced fetch retries network and picks up fresh data.
+    succeed.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(client.fetch(false).await, fresh_val);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    server.abort();
+}
