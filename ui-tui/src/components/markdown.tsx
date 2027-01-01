@@ -6,7 +6,7 @@ import { Fragment, memo, type ReactNode, useMemo } from 'react'
 
 import { ensureEmojiPresentation } from '../lib/emoji.js'
 import { BOX_CLOSE, BOX_OPEN, texToUnicode } from '../lib/mathUnicode.js'
-import { highlightLine, isHighlightable } from '../lib/syntax.js'
+import { type ColorLevel, highlightCodeLine, isHighlightable, type Token } from '../lib/syntax.js'
 import type { Theme } from '../theme.js'
 
 // `\boxed{X}` regions in `texToUnicode` output are marked with the
@@ -147,7 +147,9 @@ const isTableDivider = (row: string) => {
 const autolinkUrl = (raw: string) =>
   raw.startsWith('mailto:') || raw.startsWith('http') || !raw.includes('@') ? raw : `mailto:${raw}`
 
-const renderAutolink = (k: number, t: Theme, raw: string) => (
+const INLINE_TRIGGER_RE = /[*_`~[<$\\=^]|https?:/
+
+const renderAutolink = (k: number | string, t: Theme, raw: string) => (
   <Link key={k} url={autolinkUrl(raw)}>
     <Text color={t.color.accent} underline>
       {raw.replace(/^mailto:/, '')}
@@ -155,8 +157,12 @@ const renderAutolink = (k: number, t: Theme, raw: string) => (
   </Link>
 )
 
-export const stripInlineMarkup = (v: string) =>
-  v
+export const stripInlineMarkup = (v: string) => {
+  if (!INLINE_TRIGGER_RE.test(v)) {
+    return v
+  }
+
+  return v
     .replace(/!\[(.*?)\]\(((?:[^\s()]|\([^\s()]*\))+?)\)/g, '[image: $1] $2')
     .replace(/\[(.+?)\]\(((?:[^\s()]|\([^\s()]*\))+?)\)/g, '$1')
     .replace(/<((?:https?:\/\/|mailto:)[^>\s]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})>/g, '$1')
@@ -172,9 +178,64 @@ export const stripInlineMarkup = (v: string) =>
     .replace(/~([A-Za-z0-9]{1,8})~/g, '_$1')
     .replace(/(?<!\$)\$([^\s$](?:[^$\n]*?[^\s$])?)\$(?!\$)/g, '$1')
     .replace(/\\\(([^\n]+?)\\\)/g, '$1')
+}
+
+function measureTableColumns(rows: string[][]): { cellLens: number[][]; widths: number[] } {
+  const numCols = rows[0]!.length
+  const widths = new Array<number>(numCols).fill(0)
+  const cellLens: number[][] = new Array(rows.length)
+
+  for (let ri = 0; ri < rows.length; ri++) {
+    const row = rows[ri]!
+    const lens = new Array<number>(numCols)
+
+    for (let ci = 0; ci < numCols; ci++) {
+      const cell = row[ci] ?? ''
+      const len = stripInlineMarkup(cell).length
+      lens[ci] = len
+
+      if (len > widths[ci]!) {
+        widths[ci] = len
+      }
+    }
+
+    cellLens[ri] = lens
+  }
+
+  return { cellLens, widths }
+}
+
+function buildTableRowChildren(row: string[], lens: number[], widths: number[], t: Theme): ReactNode {
+  const numCols = widths.length
+  const children: ReactNode[] = []
+  let plainBuf = ''
+
+  for (let ci = 0; ci < numCols; ci++) {
+    const pad = ' '.repeat(Math.max(0, widths[ci]! - lens[ci]!)) + (ci < numCols - 1 ? '  ' : '')
+    const content = renderInline(t, row[ci] ?? '', `${ci}-`)
+
+    if (typeof content === 'string') {
+      plainBuf += content + pad
+    } else {
+      if (plainBuf) {
+        children.push(plainBuf)
+        plainBuf = ''
+      }
+
+      children.push(...content)
+      plainBuf = pad
+    }
+  }
+
+  if (plainBuf) {
+    children.push(plainBuf)
+  }
+
+  return children.length === 1 ? children[0] : children
+}
 
 const renderTable = (k: number, rows: string[][], t: Theme) => {
-  const widths = rows[0]!.map((_, ci) => Math.max(...rows.map(r => stripInlineMarkup(r[ci] ?? '').length)))
+  const { cellLens, widths } = measureTableColumns(rows)
 
   // Thin divider under the header.  Without it tables look like prose
   // with extra spacing because the header is just accent-coloured text
@@ -190,15 +251,9 @@ const renderTable = (k: number, rows: string[][], t: Theme) => {
     <Box flexDirection="column" key={k} paddingLeft={2}>
       {rows.map((row, ri) => (
         <Fragment key={ri}>
-          <Box>
-            {widths.map((w, ci) => (
-              <Text bold={ri === 0} color={ri === 0 ? t.color.accent : undefined} key={ci}>
-                <MdInline t={t} text={row[ci] ?? ''} />
-                {' '.repeat(Math.max(0, w - stripInlineMarkup(row[ci] ?? '').length))}
-                {ci < widths.length - 1 ? '  ' : ''}
-              </Text>
-            ))}
-          </Box>
+          <Text bold={ri === 0} color={ri === 0 ? t.color.accent : undefined}>
+            {buildTableRowChildren(row, cellLens[ri]!, widths, t)}
+          </Text>
           {ri === 0 && rows.length > 1 ? (
             <Text color={t.color.muted} dimColor>
               {sep}
@@ -210,124 +265,364 @@ const renderTable = (k: number, rows: string[][], t: Theme) => {
   )
 }
 
-function MdInline({ t, text }: { t: Theme; text: string }) {
-  const parts: ReactNode[] = []
+function appendBareUrl(parts: ReactNode[], raw: string, t: Theme, key: string): void {
+  // Bare URL — trim trailing prose punctuation into a sibling text node
+  // so `see https://x.com/, which…` keeps the comma outside the link.
+  const url = raw.replace(/[),.;:!?]+$/g, '')
 
+  parts.push(renderAutolink(key, t, url))
+
+  if (url.length < raw.length) {
+    parts.push(raw.slice(url.length))
+  }
+}
+
+function appendLinkOrMediaMatch(parts: ReactNode[], m: RegExpMatchArray, t: Theme, key: string): boolean {
+  if (m[1] && m[2]) {
+    parts.push(
+      <Text color={t.color.muted} key={key}>
+        [image: {m[1]}] {m[2]}
+      </Text>
+    )
+
+    return true
+  }
+
+  if (m[3] && m[4]) {
+    parts.push(
+      <Link key={key} url={m[4]}>
+        <Text color={t.color.accent} underline>
+          {m[3]}
+        </Text>
+      </Link>
+    )
+
+    return true
+  }
+
+  if (m[5]) {
+    parts.push(renderAutolink(key, t, m[5]))
+
+    return true
+  }
+
+  if (m[16]) {
+    appendBareUrl(parts, m[16], t, key)
+
+    return true
+  }
+
+  return false
+}
+
+function appendStrikeOrCodeMatch(parts: ReactNode[], m: RegExpMatchArray, t: Theme, key: string): boolean {
+  if (m[6]) {
+    parts.push(
+      <Text key={key} strikethrough>
+        {renderInline(t, m[6], `${key}-`)}
+      </Text>
+    )
+
+    return true
+  }
+
+  if (m[7]) {
+    // Code is the one wrap that does NOT recurse — inline `code` spans are verbatim.
+    parts.push(
+      <Text color={t.color.accent} dimColor key={key}>
+        {m[7]}
+      </Text>
+    )
+
+    return true
+  }
+
+  return false
+}
+
+function appendEmphasisMatch(parts: ReactNode[], m: RegExpMatchArray, t: Theme, key: string): boolean {
+  const boldText = m[8] ?? m[9]
+
+  if (boldText) {
+    parts.push(
+      <Text bold key={key}>
+        {renderInline(t, boldText, `${key}-`)}
+      </Text>
+    )
+
+    return true
+  }
+
+  const italicText = m[10] ?? m[11]
+
+  if (italicText) {
+    parts.push(
+      <Text italic key={key}>
+        {renderInline(t, italicText, `${key}-`)}
+      </Text>
+    )
+
+    return true
+  }
+
+  return false
+}
+
+function appendAnnotationOrMathMatch(parts: ReactNode[], m: RegExpMatchArray, t: Theme, key: string): void {
+  if (m[12]) {
+    parts.push(
+      <Text backgroundColor={t.color.diffAdded} color={t.color.diffAddedWord} key={key}>
+        {renderInline(t, m[12], `${key}-`)}
+      </Text>
+    )
+  } else if (m[13]) {
+    parts.push(
+      <Text color={t.color.muted} key={key}>
+        [{m[13]}]
+      </Text>
+    )
+  } else if (m[14]) {
+    parts.push(
+      <Text color={t.color.muted} key={key}>
+        ^{m[14]}
+      </Text>
+    )
+  } else if (m[15]) {
+    parts.push(
+      <Text color={t.color.muted} key={key}>
+        _{m[15]}
+      </Text>
+    )
+  } else if (m[17] ?? m[18]) {
+    // Inline math is run through `texToUnicode` (Greek letters, ℕℤℚℝ,
+    // operators, sub/superscripts, fractions) and rendered in italic
+    // accent. Italic is the disambiguator — links use accent+underline,
+    // so without italic readers can't tell `\mathbb{R}` (math) from a
+    // hyperlinked word. Anything `texToUnicode` doesn't recognise is
+    // preserved verbatim, so unfamiliar commands just look like their
+    // raw LaTeX rather than vanishing.
+    parts.push(
+      <Text color={t.color.accent} italic key={key}>
+        {renderMath(texToUnicode((m[17] ?? m[18])!))}
+      </Text>
+    )
+  }
+}
+
+function appendInlineMatch(parts: ReactNode[], m: RegExpMatchArray, t: Theme, key: string): void {
+  if (
+    appendLinkOrMediaMatch(parts, m, t, key) ||
+    appendStrikeOrCodeMatch(parts, m, t, key) ||
+    appendEmphasisMatch(parts, m, t, key)
+  ) {
+    return
+  }
+
+  appendAnnotationOrMathMatch(parts, m, t, key)
+}
+
+function renderInline(t: Theme, text: string, keyPrefix = ''): ReactNode[] | string {
+  if (!INLINE_TRIGGER_RE.test(text)) {
+    return text
+  }
+
+  const parts: ReactNode[] = []
   let last = 0
 
   for (const m of text.matchAll(INLINE_RE)) {
-    const i = m.index ?? 0
-    const k = parts.length
+    const i = m.index
 
     if (i > last) {
-      parts.push(<Text key={k}>{text.slice(last, i)}</Text>)
+      parts.push(text.slice(last, i))
     }
 
-    if (m[1] && m[2]) {
-      parts.push(
-        <Text color={t.color.muted} key={parts.length}>
-          [image: {m[1]}] {m[2]}
-        </Text>
-      )
-    } else if (m[3] && m[4]) {
-      parts.push(
-        <Link key={parts.length} url={m[4]}>
-          <Text color={t.color.accent} underline>
-            {m[3]}
-          </Text>
-        </Link>
-      )
-    } else if (m[5]) {
-      parts.push(renderAutolink(parts.length, t, m[5]))
-    } else if (m[6]) {
-      parts.push(
-        <Text key={parts.length} strikethrough>
-          <MdInline t={t} text={m[6]} />
-        </Text>
-      )
-    } else if (m[7]) {
-      // Code is the one wrap that does NOT recurse — inline `code` spans
-      // are verbatim by definition. Letting MdInline reprocess them
-      // would corrupt regex examples and shell snippets.
-      parts.push(
-        <Text color={t.color.accent} dimColor key={parts.length}>
-          {m[7]}
-        </Text>
-      )
-    } else if (m[8] ?? m[9]) {
-      // Recurse into bold / italic / strike / highlight so nested
-      // `$...$` math (and other inline tokens) inside a `**bolded
-      // statement with $\mathbb{Z}$ math**` actually render. Without
-      // this the inner content is dropped into a single `<Text bold>`
-      // verbatim and the math renderer never sees it.
-      parts.push(
-        <Text bold key={parts.length}>
-          <MdInline t={t} text={m[8] ?? m[9]!} />
-        </Text>
-      )
-    } else if (m[10] ?? m[11]) {
-      parts.push(
-        <Text italic key={parts.length}>
-          <MdInline t={t} text={m[10] ?? m[11]!} />
-        </Text>
-      )
-    } else if (m[12]) {
-      parts.push(
-        <Text backgroundColor={t.color.diffAdded} color={t.color.diffAddedWord} key={parts.length}>
-          <MdInline t={t} text={m[12]} />
-        </Text>
-      )
-    } else if (m[13]) {
-      parts.push(
-        <Text color={t.color.muted} key={parts.length}>
-          [{m[13]}]
-        </Text>
-      )
-    } else if (m[14]) {
-      parts.push(
-        <Text color={t.color.muted} key={parts.length}>
-          ^{m[14]}
-        </Text>
-      )
-    } else if (m[15]) {
-      parts.push(
-        <Text color={t.color.muted} key={parts.length}>
-          _{m[15]}
-        </Text>
-      )
-    } else if (m[16]) {
-      // Bare URL — trim trailing prose punctuation into a sibling text node
-      // so `see https://x.com/, which…` keeps the comma outside the link.
-      const url = m[16].replace(/[),.;:!?]+$/g, '')
-
-      parts.push(renderAutolink(parts.length, t, url))
-
-      if (url.length < m[16].length) {
-        parts.push(<Text key={parts.length}>{m[16].slice(url.length)}</Text>)
-      }
-    } else if (m[17] ?? m[18]) {
-      // Inline math is run through `texToUnicode` (Greek letters, ℕℤℚℝ,
-      // operators, sub/superscripts, fractions) and rendered in italic
-      // accent. Italic is the disambiguator — links use accent+underline,
-      // so without italic readers can't tell `\mathbb{R}` (math) from a
-      // hyperlinked word. Anything `texToUnicode` doesn't recognise is
-      // preserved verbatim, so unfamiliar commands just look like their
-      // raw LaTeX rather than vanishing.
-      parts.push(
-        <Text color={t.color.accent} italic key={parts.length}>
-          {renderMath(texToUnicode(m[17] ?? m[18]!))}
-        </Text>
-      )
-    }
-
+    appendInlineMatch(parts, m, t, `${keyPrefix}${parts.length}`)
     last = i + m[0].length
   }
 
-  if (last < text.length) {
-    parts.push(<Text key={parts.length}>{text.slice(last)}</Text>)
+  if (last === 0) {
+    return text
   }
 
-  return <Text wrap="wrap-trim">{parts.length ? parts : text}</Text>
+  if (last < text.length) {
+    parts.push(text.slice(last))
+  }
+
+  return parts
+}
+
+function flushProseBatch(nodes: ReactNode[], proseBatch: string[]): void {
+  if (!proseBatch.length) {
+    return
+  }
+
+  nodes.push(
+    <Text key={nodes.length} wrap="wrap-trim">
+      {proseBatch.join('\n')}
+    </Text>
+  )
+  proseBatch.length = 0
+}
+
+class MarkdownBuffer {
+  readonly nodes: ReactNode[] = []
+  readonly proseBatch: string[] = []
+  prevKind: Kind = null
+
+  gap(): void {
+    if ((this.nodes.length === 0 && this.proseBatch.length === 0) || this.prevKind === 'blank') {
+      return
+    }
+
+    if (this.proseBatch.length) {
+      this.proseBatch.push(' ')
+    } else {
+      this.nodes.push(<Text key={`gap-${this.nodes.length}`}> </Text>)
+    }
+
+    this.prevKind = 'blank'
+  }
+
+  start(kind: Exclude<Kind, null | 'blank'>): void {
+    if (this.prevKind && this.prevKind !== 'blank' && this.prevKind !== kind) {
+      this.gap()
+    }
+
+    this.prevKind = kind
+  }
+
+  pushNode(node: ReactNode): void {
+    flushProseBatch(this.nodes, this.proseBatch)
+    this.nodes.push(node)
+  }
+
+  pushParagraph(t: Theme, text: string): void {
+    const content = renderInline(t, text)
+
+    if (typeof content === 'string') {
+      this.proseBatch.push(content)
+    } else {
+      flushProseBatch(this.nodes, this.proseBatch)
+      this.nodes.push(
+        <Text key={this.nodes.length} wrap="wrap-trim">
+          {content}
+        </Text>
+      )
+    }
+  }
+
+  nextKey(): number {
+    return this.nodes.length + (this.proseBatch.length ? 1 : 0)
+  }
+
+  finish(): ReactNode[] {
+    flushProseBatch(this.nodes, this.proseBatch)
+
+    return this.nodes
+  }
+}
+
+function renderTokenLine(tokens: Token[], key: number): ReactNode {
+  return (
+    <Text key={key}>
+      {tokens.map(([color, text], kk) =>
+        color ? (
+          <Text color={color} key={kk}>
+            {text}
+          </Text>
+        ) : (
+          text
+        )
+      )}
+    </Text>
+  )
+}
+
+function flushCodeBatch(out: ReactNode[], batch: string[], color: string): void {
+  if (!batch.length) {
+    return
+  }
+
+  const joined = batch.join('\n')
+
+  out.push(
+    color ? (
+      <Text color={color} key={out.length}>
+        {joined}
+      </Text>
+    ) : (
+      <Text key={out.length}>{joined}</Text>
+    )
+  )
+  batch.length = 0
+}
+
+function renderDiffLine(line: string, key: number, t: Theme): ReactNode {
+  if (line.startsWith('+')) {
+    return (
+      <Text backgroundColor={t.color.diffAdded} color={t.color.diffAddedWord} key={key}>
+        {line}
+      </Text>
+    )
+  }
+
+  if (line.startsWith('-')) {
+    return (
+      <Text backgroundColor={t.color.diffRemoved} color={t.color.diffRemovedWord} key={key}>
+        {line}
+      </Text>
+    )
+  }
+
+  if (line.startsWith('@@')) {
+    return (
+      <Text color={t.color.muted} key={key}>
+        {line}
+      </Text>
+    )
+  }
+
+  return (
+    <Text dimColor={line.startsWith(' ')} key={key}>
+      {line}
+    </Text>
+  )
+}
+
+function renderPlainOrDiffCode(block: string[], isDiff: boolean, t: Theme): ReactNode[] {
+  return block.map((line, j) => (isDiff ? renderDiffLine(line, j, t) : <Text key={j}>{line}</Text>))
+}
+
+export function renderHighlightedCode(block: string[], lang: string, t: Theme, level?: ColorLevel): ReactNode[] {
+  const out: ReactNode[] = []
+  const batch: string[] = []
+  let batchColor = ''
+
+  for (const line of block) {
+    const res = highlightCodeLine(line, lang, t, level)
+
+    if (res.kind === 'empty') {
+      flushCodeBatch(out, batch, batchColor)
+      batchColor = ''
+    } else if (res.kind === 'tokens') {
+      flushCodeBatch(out, batch, batchColor)
+      batchColor = ''
+      out.push(renderTokenLine(res.tokens, out.length))
+    } else {
+      const nextColor = res.kind === 'single' ? res.color : ''
+
+      if (batch.length && nextColor !== batchColor) {
+        flushCodeBatch(out, batch, batchColor)
+      }
+
+      batchColor = nextColor
+      batch.push(res.text)
+    }
+  }
+
+  flushCodeBatch(out, batch, batchColor)
+
+  return out
 }
 
 // Cross-instance parsed-children cache: useMemo's per-instance cache dies
@@ -379,29 +674,17 @@ function MdImpl({ compact, t, text }: MdProps) {
     }
 
     const lines = ensureEmojiPresentation(text).split('\n')
-    const nodes: ReactNode[] = []
+    const buf = new MarkdownBuffer()
+    const gap = () => buf.gap()
+    const start = (kind: Exclude<Kind, null | 'blank'>) => buf.start(kind)
+    const pushNode = (node: ReactNode) => buf.pushNode(node)
+    const pushParagraph = (theme: Theme, lineText: string) => buf.pushParagraph(theme, lineText)
 
-    let prevKind: Kind = null
     let i = 0
-
-    const gap = () => {
-      if (nodes.length && prevKind !== 'blank') {
-        nodes.push(<Text key={`gap-${nodes.length}`}> </Text>)
-        prevKind = 'blank'
-      }
-    }
-
-    const start = (kind: Exclude<Kind, null | 'blank'>) => {
-      if (prevKind && prevKind !== 'blank' && prevKind !== kind) {
-        gap()
-      }
-
-      prevKind = kind
-    }
 
     while (i < lines.length) {
       const line = lines[i]!
-      const key = nodes.length
+      const key = buf.nextKey()
 
       if (!line.trim()) {
         if (!compact) {
@@ -423,7 +706,7 @@ function MdImpl({ compact, t, text }: MdProps) {
 
       if (media) {
         start('paragraph')
-        nodes.push(
+        pushNode(
           <Text color={t.color.muted} key={key} wrap="wrap-trim">
             {'▸ '}
 
@@ -460,7 +743,7 @@ function MdImpl({ compact, t, text }: MdProps) {
 
         if (['md', 'markdown'].includes(lang)) {
           start('paragraph')
-          nodes.push(<Md compact={compact} key={key} t={t} text={block.join('\n')} />)
+          pushNode(<Md compact={compact} key={key} t={t} text={block.join('\n')} />)
 
           continue
         }
@@ -470,42 +753,11 @@ function MdImpl({ compact, t, text }: MdProps) {
         const isDiff = lang === 'diff'
         const highlighted = !isDiff && isHighlightable(lang)
 
-        nodes.push(
+        pushNode(
           <Box flexDirection="column" key={key} paddingLeft={2}>
             {lang && !isDiff && <Text color={t.color.muted}>{'─ ' + lang}</Text>}
 
-            {block.map((l, j) => {
-              if (highlighted) {
-                return (
-                  <Text key={j}>
-                    {highlightLine(l, lang, t).map(([color, text], kk) =>
-                      color ? (
-                        <Text color={color} key={kk}>
-                          {text}
-                        </Text>
-                      ) : (
-                        <Text key={kk}>{text}</Text>
-                      )
-                    )}
-                  </Text>
-                )
-              }
-
-              const add = isDiff && l.startsWith('+')
-              const del = isDiff && l.startsWith('-')
-              const hunk = isDiff && l.startsWith('@@')
-
-              return (
-                <Text
-                  backgroundColor={add ? t.color.diffAdded : del ? t.color.diffRemoved : undefined}
-                  color={add ? t.color.diffAddedWord : del ? t.color.diffRemovedWord : hunk ? t.color.muted : undefined}
-                  dimColor={isDiff && !add && !del && !hunk && l.startsWith(' ')}
-                  key={j}
-                >
-                  {l}
-                </Text>
-              )
-            })}
+            {highlighted ? renderHighlightedCode(block, lang, t) : renderPlainOrDiffCode(block, isDiff, t)}
           </Box>
         )
 
@@ -530,7 +782,7 @@ function MdImpl({ compact, t, text }: MdProps) {
           const inner = sameLineClose[1]!.trim()
 
           start('code')
-          nodes.push(
+          pushNode(
             <Box flexDirection="column" key={key} paddingLeft={2}>
               {inner ? <Text color={t.color.accent}>{renderMath(texToUnicode(inner))}</Text> : null}
             </Box>
@@ -555,7 +807,7 @@ function MdImpl({ compact, t, text }: MdProps) {
 
         if (closeIdx < 0) {
           start('paragraph')
-          nodes.push(<MdInline key={key} t={t} text={line} />)
+          pushParagraph(t, line)
           i++
 
           continue
@@ -576,7 +828,7 @@ function MdImpl({ compact, t, text }: MdProps) {
         }
 
         start('code')
-        nodes.push(
+        pushNode(
           <Box flexDirection="column" key={key} paddingLeft={2}>
             {block.map((l, j) => (
               <Text color={t.color.accent} key={j}>
@@ -594,9 +846,9 @@ function MdImpl({ compact, t, text }: MdProps) {
 
       if (heading) {
         start('heading')
-        nodes.push(
+        pushNode(
           <Text bold color={t.color.accent} key={key} wrap="wrap-trim">
-            <MdInline t={t} text={heading} />
+            {renderInline(t, heading)}
           </Text>
         )
         i++
@@ -606,9 +858,9 @@ function MdImpl({ compact, t, text }: MdProps) {
 
       if (i + 1 < lines.length && SETEXT_RE.test(lines[i + 1]!)) {
         start('heading')
-        nodes.push(
+        pushNode(
           <Text bold color={t.color.accent} key={key} wrap="wrap-trim">
-            <MdInline t={t} text={line.trim()} />
+            {renderInline(t, line.trim())}
           </Text>
         )
         i += 2
@@ -618,7 +870,7 @@ function MdImpl({ compact, t, text }: MdProps) {
 
       if (HR_RE.test(line)) {
         start('rule')
-        nodes.push(
+        pushNode(
           <Text color={t.color.muted} key={key}>
             {'─'.repeat(36)}
           </Text>
@@ -632,18 +884,18 @@ function MdImpl({ compact, t, text }: MdProps) {
 
       if (footnote) {
         start('list')
-        nodes.push(
+        pushNode(
           <Text color={t.color.muted} key={key} wrap="wrap-trim">
-            [{footnote[1]}] <MdInline t={t} text={footnote[2] ?? ''} />
+            [{footnote[1]}] {renderInline(t, footnote[2]!)}
           </Text>
         )
         i++
 
         while (i < lines.length && /^\s{2,}\S/.test(lines[i]!)) {
-          nodes.push(
+          pushNode(
             <Box key={`${key}-cont-${i}`} paddingLeft={2}>
               <Text color={t.color.muted} wrap="wrap-trim">
-                <MdInline t={t} text={lines[i]!.trim()} />
+                {renderInline(t, lines[i]!.trim())}
               </Text>
             </Box>
           )
@@ -655,7 +907,7 @@ function MdImpl({ compact, t, text }: MdProps) {
 
       if (i + 1 < lines.length && DEF_RE.test(lines[i + 1]!)) {
         start('list')
-        nodes.push(
+        pushNode(
           <Text bold key={key} wrap="wrap-trim">
             {line.trim()}
           </Text>
@@ -669,10 +921,10 @@ function MdImpl({ compact, t, text }: MdProps) {
             break
           }
 
-          nodes.push(
+          pushNode(
             <Text key={`${key}-def-${i}`} wrap="wrap-trim">
               <Text color={t.color.muted}> · </Text>
-              <MdInline t={t} text={def} />
+              {renderInline(t, def)}
             </Text>
           )
           i++
@@ -689,11 +941,11 @@ function MdImpl({ compact, t, text }: MdProps) {
         const task = bullet[2]!.match(TASK_RE)
         const marker = task ? (task[1]!.toLowerCase() === 'x' ? '☑' : '☐') : '•'
 
-        nodes.push(
+        pushNode(
           <Box key={key} paddingLeft={indentDepth(bullet[1]!) * 2}>
             <Text wrap="wrap-trim">
               <Text color={t.color.muted}>{marker} </Text>
-              <MdInline t={t} text={task ? task[2]! : bullet[2]!} />
+              {renderInline(t, task ? task[2]! : bullet[2]!)}
             </Text>
           </Box>
         )
@@ -706,11 +958,11 @@ function MdImpl({ compact, t, text }: MdProps) {
 
       if (numbered) {
         start('list')
-        nodes.push(
+        pushNode(
           <Box key={key} paddingLeft={indentDepth(numbered[1]!) * 2}>
             <Text wrap="wrap-trim">
               <Text color={t.color.muted}>{numbered[2]}. </Text>
-              <MdInline t={t} text={numbered[3]!} />
+              {renderInline(t, numbered[3]!)}
             </Text>
           </Box>
         )
@@ -731,12 +983,12 @@ function MdImpl({ compact, t, text }: MdProps) {
           i++
         }
 
-        nodes.push(
+        pushNode(
           <Box flexDirection="column" key={key}>
             {quoteLines.map((ql, qi) => (
               <Box key={qi} paddingLeft={Math.max(0, ql.depth - 1) * 2}>
                 <Text color={t.color.muted} wrap="wrap-trim">
-                  │ <MdInline t={t} text={ql.text} />
+                  │ {renderInline(t, ql.text)}
                 </Text>
               </Box>
             ))}
@@ -755,7 +1007,7 @@ function MdImpl({ compact, t, text }: MdProps) {
           rows.push(splitRow(lines[i]!))
         }
 
-        nodes.push(renderTable(key, rows, t))
+        pushNode(renderTable(key, rows, t))
 
         continue
       }
@@ -770,7 +1022,7 @@ function MdImpl({ compact, t, text }: MdProps) {
 
       if (summary) {
         start('paragraph')
-        nodes.push(
+        pushNode(
           <Text color={t.color.muted} key={key} wrap="wrap-trim">
             ▶ {summary}
           </Text>
@@ -782,7 +1034,7 @@ function MdImpl({ compact, t, text }: MdProps) {
 
       if (/^<\/?[^>]+>$/.test(line.trim())) {
         start('paragraph')
-        nodes.push(
+        pushNode(
           <Text color={t.color.muted} key={key} wrap="wrap-trim">
             {line.trim()}
           </Text>
@@ -808,17 +1060,18 @@ function MdImpl({ compact, t, text }: MdProps) {
         }
 
         if (rows.length) {
-          nodes.push(renderTable(key, rows, t))
+          pushNode(renderTable(key, rows, t))
         }
 
         continue
       }
 
       start('paragraph')
-      nodes.push(<MdInline key={key} t={t} text={line} />)
+      pushParagraph(t, line)
       i++
     }
 
+    const nodes = buf.finish()
     cacheSet(bucket, cacheKey, nodes)
 
     return nodes

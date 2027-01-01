@@ -78,8 +78,28 @@ function graphemeStops(s: string) {
   return stops
 }
 
-function snapPos(s: string, p: number) {
+const NON_SIMPLE_ASCII_RE = /[^\x20-\x7e\n]/
+let lastAsciiText = ''
+let lastAsciiResult = true
+
+function isSimpleAscii(s: string): boolean {
+  if (s === lastAsciiText) {
+    return lastAsciiResult
+  }
+
+  lastAsciiText = s
+  lastAsciiResult = !NON_SIMPLE_ASCII_RE.test(s)
+
+  return lastAsciiResult
+}
+
+export function snapPos(s: string, p: number) {
   const pos = Math.max(0, Math.min(p, s.length))
+
+  if (isSimpleAscii(s)) {
+    return Math.floor(pos)
+  }
+
   let last = 0
 
   for (const stop of graphemeStops(s)) {
@@ -93,7 +113,13 @@ function snapPos(s: string, p: number) {
   return last
 }
 
-function prevPos(s: string, p: number) {
+export function prevPos(s: string, p: number) {
+  if (isSimpleAscii(s)) {
+    const pos = Math.floor(Math.max(0, Math.min(p, s.length)))
+
+    return pos > 0 ? pos - 1 : 0
+  }
+
   const pos = snapPos(s, p)
   let prev = 0
 
@@ -108,7 +134,13 @@ function prevPos(s: string, p: number) {
   return prev
 }
 
-function nextPos(s: string, p: number) {
+export function nextPos(s: string, p: number) {
+  if (isSimpleAscii(s)) {
+    const pos = Math.floor(Math.max(0, Math.min(p, s.length)))
+
+    return pos < s.length ? pos + 1 : s.length
+  }
+
   const pos = snapPos(s, p)
 
   for (const stop of graphemeStops(s)) {
@@ -183,26 +215,47 @@ export function lineNav(s: string, p: number, dir: -1 | 1): null | number {
 
 export { offsetFromPosition }
 
-function renderWithCursor(value: string, cursor: number) {
-  const pos = Math.max(0, Math.min(cursor, value.length))
+function renderAsciiWithCursor(value: string, pos: number): string {
+  if (pos >= value.length) {
+    return value + invert(' ')
+  }
 
-  let out = '',
-    done = false
+  const ch = value[pos]!
 
-  for (const { segment, index } of seg().segment(value)) {
+  return ch === '\n'
+    ? value.slice(0, pos) + invert(' ') + value.slice(pos)
+    : value.slice(0, pos) + invert(ch) + value.slice(pos + 1)
+}
+
+function renderUnicodeWithCursor(value: string, pos: number): string {
+  let out = ''
+  let done = false
+
+  for (const { index, segment } of seg().segment(value)) {
     if (!done && index >= pos) {
-      out += invert(index === pos && segment !== '\n' ? segment : ' ')
       done = true
 
       if (index === pos && segment !== '\n') {
+        out += invert(segment)
+
         continue
       }
+
+      out += invert(' ')
     }
 
     out += segment
   }
 
   return done ? out : out + invert(' ')
+}
+
+export function renderWithCursor(value: string, cursor: number): string {
+  const pos = Math.max(0, Math.min(cursor, value.length))
+
+  return isSimpleAscii(value) && Number.isInteger(pos)
+    ? renderAsciiWithCursor(value, pos)
+    : renderUnicodeWithCursor(value, pos)
 }
 
 function renderWithSelection(value: string, start: number, end: number) {
