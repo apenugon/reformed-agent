@@ -4,15 +4,17 @@
 fn configured_picker_app(provider: &str) -> App {
     let mut app = build_test_app(&hermes_config::hermes_home());
     app.current_model = "openai:fixture-chat".to_owned();
-    std::sync::Arc::make_mut(&mut app.config).llm_providers.insert(
-        provider.into(),
-        hermes_config::LlmProviderConfig {
-            base_url: Some("http://127.0.0.1:9/v1".into()),
-            models: vec!["alpha-model".into(), "beta-model".into()],
-            discover_models: false,
-            ..Default::default()
-        },
-    );
+    std::sync::Arc::make_mut(&mut app.config)
+        .llm_providers
+        .insert(
+            provider.into(),
+            hermes_config::LlmProviderConfig {
+                base_url: Some("http://127.0.0.1:9/v1".into()),
+                models: vec!["alpha-model".into(), "beta-model".into()],
+                discover_models: false,
+                ..Default::default()
+            },
+        );
     app
 }
 
@@ -139,7 +141,10 @@ fn provider_picker_takes_keys_whilst_the_model_lists_load() {
         let modal = state.modal.as_mut().unwrap();
         assert_eq!(modal.title, "Select Provider (loading model lists)");
         let detail = &modal.selected_item().unwrap().detail;
-        assert!(detail.starts_with("OpenAI API (api.openai.com, API key) • auth:"), "{detail}");
+        assert!(
+            detail.starts_with("OpenAI API (api.openai.com, API key) • auth:"),
+            "{detail}"
+        );
 
         // A model name can rank another provider first. The selection stays where it was.
         modal.query = "anpc".to_owned();
@@ -159,10 +164,18 @@ fn provider_picker_takes_keys_whilst_the_model_lists_load() {
         assert_eq!(modal.title, "Select Provider");
         let first = &modal.items[modal.filtered_indices[0]];
         assert_eq!(first.value, "openai");
-        assert!(first.detail.contains("• 1 models • anpc-1 •"), "{}", first.detail);
+        assert!(
+            first.detail.contains("• 1 models • anpc-1 •"),
+            "{}",
+            first.detail
+        );
 
         // Lists that arrive whilst another picker is open leave it alone.
-        state.open_modal(PickerModal::new(PickerKind::Personality, "Other", Vec::new()));
+        state.open_modal(PickerModal::new(
+            PickerKind::Personality,
+            "Other",
+            Vec::new(),
+        ));
         state.provider_lists = Some(tokio::spawn(std::future::ready(Vec::new())));
         wait_for_picker_task(state.provider_lists.as_ref().unwrap()).await;
         assert!(!show_provider_lists(&mut state, &app).await);
@@ -227,4 +240,83 @@ fn model_picker_takes_keys_whilst_its_models_load() {
         state.close_modal();
         assert!(state.provider_models.is_none());
     });
+}
+
+fn insert_auth_provider(
+    app: &mut App,
+    slug: &str,
+    api_key: Option<&str>,
+    api_key_env: Option<&str>,
+    api_key_env_source: Option<&str>,
+) {
+    std::sync::Arc::make_mut(&mut app.config)
+        .llm_providers
+        .insert(
+            slug.into(),
+            hermes_config::LlmProviderConfig {
+                base_url: Some("http://127.0.0.1:9/v1".into()),
+                api_key: api_key.map(str::to_owned),
+                api_key_env: api_key_env.map(str::to_owned),
+                api_key_env_source: api_key_env_source.map(str::to_owned),
+                ..Default::default()
+            },
+        );
+}
+
+#[test]
+fn configured_provider_picker_reports_configured_auth_without_exposing_keys() {
+    if !crate::isolated_test_profile::enter(
+        "tui::tests::configured_provider_picker_reports_configured_auth_without_exposing_keys",
+    ) {
+        return;
+    }
+    let mut app = build_test_app(&hermes_config::hermes_home());
+    insert_auth_provider(
+        &mut app,
+        "alpha-direct",
+        Some("synthetic-secret"),
+        None,
+        None,
+    );
+    insert_auth_provider(&mut app, "beta-env", None, Some(" PATH "), None);
+    insert_auth_provider(
+        &mut app,
+        "delta-dedup",
+        Some("synthetic-env-key"),
+        Some(" PATH "),
+        Some("PATH"),
+    );
+    insert_auth_provider(
+        &mut app,
+        "gamma-missing",
+        Some("${HERMES_TEST_ABSENT_PICKER_KEY}"),
+        Some("HERMES_TEST_ABSENT_PICKER_KEY"),
+        None,
+    );
+    let mut state = TuiState::default();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        state.provider_lists = Some(tokio::spawn(std::future::ready(Vec::new())));
+        open_model_provider_modal(&mut state, &app).await;
+    });
+    let detail = |slug: &str| {
+        state
+            .modal
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .find(|item| item.value == slug)
+            .unwrap()
+            .detail
+            .clone()
+    };
+    let direct = detail("alpha-direct");
+    assert!(direct.ends_with("• auth:config"), "{direct}");
+    assert!(!direct.contains("synthetic-secret"), "{direct}");
+    assert!(detail("beta-env").ends_with("• auth:env:PATH"));
+    let dedup = detail("delta-dedup");
+    assert!(dedup.ends_with("• auth:env:PATH"), "{dedup}");
+    assert!(!dedup.contains("synthetic-env-key"), "{dedup}");
+    assert!(detail("gamma-missing")
+        .contains("auth:missing (setup: /auth gamma-missing or HERMES_TEST_ABSENT_PICKER_KEY)"));
 }

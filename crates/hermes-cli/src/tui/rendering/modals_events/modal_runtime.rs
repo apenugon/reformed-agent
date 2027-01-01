@@ -236,7 +236,54 @@ pub(in crate::tui) async fn load_token_store_providers() -> HashSet<String> {
         .collect()
 }
 
-fn provider_auth_detail(provider: &str, token_store_providers: &HashSet<String>) -> String {
+fn push_unique(sources: &mut Vec<String>, label: String) {
+    if !sources.contains(&label) {
+        sources.push(label);
+    }
+}
+
+fn configured_provider_auth<'a>(
+    config: &'a hermes_config::GatewayConfig,
+    normalized: &str,
+    sources: &mut Vec<String>,
+) -> Option<&'a str> {
+    let entry = config
+        .llm_providers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(normalized))
+        .map(|(_, entry)| entry)?;
+    let env_hint = entry
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|var| !var.is_empty());
+    if let Some(var) =
+        env_hint.filter(|var| std::env::var(var).is_ok_and(|value| !value.trim().is_empty()))
+    {
+        push_unique(sources, format!("env:{var}"));
+    }
+    if entry
+        .api_key
+        .as_deref()
+        .and_then(hermes_agent::provider_profiles::resolve_api_key_literal_or_env_ref)
+        .is_some()
+    {
+        let label = entry
+            .api_key_env_source
+            .as_deref()
+            .map(str::trim)
+            .filter(|var| !var.is_empty())
+            .map_or_else(|| "config".to_string(), |var| format!("env:{var}"));
+        push_unique(sources, label);
+    }
+    env_hint
+}
+
+fn provider_auth_detail(
+    provider: &str,
+    config: &hermes_config::GatewayConfig,
+    token_store_providers: &HashSet<String>,
+) -> String {
     let normalized = provider.trim().to_ascii_lowercase();
     let mut sources: Vec<String> = Vec::new();
     for key in provider_env_key_hints(&normalized) {
@@ -249,6 +296,7 @@ fn provider_auth_detail(provider: &str, token_store_providers: &HashSet<String>)
             break;
         }
     }
+    let configured_hint = configured_provider_auth(config, &normalized, &mut sources);
     if token_store_providers.contains(&normalized) {
         sources.push("vault".to_string());
     }
@@ -261,9 +309,8 @@ fn provider_auth_detail(provider: &str, token_store_providers: &HashSet<String>)
     }
 
     if sources.is_empty() {
-        let setup_hint = provider_env_key_hints(&normalized)
-            .first()
-            .copied()
+        let setup_hint = configured_hint
+            .or_else(|| provider_env_key_hints(&normalized).first().copied())
             .unwrap_or("API_KEY");
         format!("auth:missing (setup: /auth {normalized} or {setup_hint})")
     } else {
@@ -314,7 +361,7 @@ async fn provider_items(app: &App, entries: Option<&[ProviderCatalogEntry]>) -> 
     crate::model_switch::provider_slugs_for_config(&app.config)
         .iter()
         .map(|provider| {
-            let auth_detail = provider_auth_detail(provider, &token_store_providers);
+            let auth_detail = provider_auth_detail(provider, &app.config, &token_store_providers);
             let description = crate::model_switch::provider_picker_description(provider);
             let detail = match entries {
                 None => format!("{description} • {auth_detail}"),
