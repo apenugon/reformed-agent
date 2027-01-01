@@ -475,4 +475,29 @@ mod tests {
         let unpaged = paged_read_command("/workspace/plain.txt", None, None);
         assert!(unpaged.contains("base64 < /workspace/plain.txt"));
     }
+
+    #[test]
+    fn paged_read_command_handles_saturated_end_without_early_quit() {
+        let cmd = paged_read_command("/workspace/huge.log", Some(1), Some(u64::MAX));
+        let expected = format!("sed -n '2,{}p'", u64::MAX);
+        assert!(cmd.contains(&expected), "{cmd}");
+        assert!(!cmd.contains("p;"), "{cmd}");
+    }
+
+    #[tokio::test]
+    async fn client_setup_error_surfaces_as_config_error() {
+        let backend = ChronoVmBackend {
+            exec_url: build_exec_url("http://127.0.0.1:1", Some("sbx-1")),
+            api_key: Some("cvm_test_key".into()),
+            default_timeout: 10,
+            max_output_size: 1024,
+            client: Err("Failed to initialise ChronoVM HTTP client".into()),
+        };
+        let err = backend
+            .execute_command("echo hi", None, None, false, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentError::Config(_)), "{err:?}");
+        assert!(err.to_string().contains("HTTP client"), "{err}");
+    }
 }
