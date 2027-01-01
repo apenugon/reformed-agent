@@ -7,18 +7,19 @@
 
 use async_trait::async_trait;
 use indexmap::IndexMap;
-use regex::Regex;
+use regex::{CaptureLocations, Regex, RegexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use hermes_core::sync::RwLockExt;
 use hermes_core::{tool_schema, JsonSchema, ToolError, ToolHandler, ToolSchema};
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -1100,79 +1101,134 @@ fn matches_pair(open: Option<char>, close: char) -> bool {
     )
 }
 
-fn extract_symbols(path: &Path, content: &str) -> Vec<UltraFeatureSymbol> {
-    let patterns: &[(&str, &str)] = match language_for_path(path) {
-        "rust" => &[
-            (
-                "function",
-                r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)",
-            ),
-            (
-                "struct",
-                r"^\s*(?:pub(?:\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)",
-            ),
-            (
-                "enum",
-                r"^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+([A-Za-z_][A-Za-z0-9_]*)",
-            ),
-            (
-                "trait",
-                r"^\s*(?:pub(?:\([^)]*\))?\s+)?trait\s+([A-Za-z_][A-Za-z0-9_]*)",
-            ),
-            (
-                "const",
-                r"^\s*(?:pub(?:\([^)]*\))?\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)",
-            ),
-        ],
-        "python" => &[
-            ("function", r"^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("),
-            ("class", r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)"),
-        ],
-        "javascript" | "typescript" => &[
-            (
-                "function",
-                r"^\s*(?:export\s+)?function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
-            ),
-            (
-                "class",
-                r"^\s*(?:export\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)",
-            ),
-            (
-                "interface",
-                r"^\s*(?:export\s+)?interface\s+([A-Za-z_][A-Za-z0-9_]*)",
-            ),
-            (
-                "type",
-                r"^\s*(?:export\s+)?type\s+([A-Za-z_][A-Za-z0-9_]*)\s*=",
-            ),
-            (
-                "const",
-                r"^\s*(?:export\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=",
-            ),
-        ],
-        "go" => &[
-            (
-                "function",
-                r"^\s*func\s+(?:\([^)]+\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(",
-            ),
-            ("type", r"^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\s+"),
-        ],
-        _ => &[],
-    };
-    let compiled = patterns
+struct CompiledSymbolTable {
+    any: RegexSet,
+    patterns: Vec<(&'static str, Regex)>,
+}
+
+fn compile_symbol_table(specs: &[(&'static str, &'static str)]) -> CompiledSymbolTable {
+    let any =
+        RegexSet::new(specs.iter().map(|(_, pat)| *pat)).expect("static symbol regex set is valid");
+    let patterns = specs
         .iter()
-        .filter_map(|(kind, pat)| Regex::new(pat).ok().map(|re| (*kind, re)))
-        .collect::<Vec<_>>();
+        .map(|(kind, pat)| {
+            (
+                *kind,
+                Regex::new(pat).expect("static symbol regex is valid"),
+            )
+        })
+        .collect();
+    CompiledSymbolTable { any, patterns }
+}
+
+static RUST_SYMBOL_TABLE: LazyLock<CompiledSymbolTable> = LazyLock::new(|| {
+    compile_symbol_table(&[
+        (
+            "function",
+            r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)",
+        ),
+        (
+            "struct",
+            r"^\s*(?:pub(?:\([^)]*\))?\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)",
+        ),
+        (
+            "enum",
+            r"^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+([A-Za-z_][A-Za-z0-9_]*)",
+        ),
+        (
+            "trait",
+            r"^\s*(?:pub(?:\([^)]*\))?\s+)?trait\s+([A-Za-z_][A-Za-z0-9_]*)",
+        ),
+        (
+            "const",
+            r"^\s*(?:pub(?:\([^)]*\))?\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)",
+        ),
+    ])
+});
+
+static PYTHON_SYMBOL_TABLE: LazyLock<CompiledSymbolTable> = LazyLock::new(|| {
+    compile_symbol_table(&[
+        ("function", r"^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("),
+        ("class", r"^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)"),
+    ])
+});
+
+static JS_TS_SYMBOL_TABLE: LazyLock<CompiledSymbolTable> = LazyLock::new(|| {
+    compile_symbol_table(&[
+        (
+            "function",
+            r"^\s*(?:export\s+)?function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+        ),
+        (
+            "class",
+            r"^\s*(?:export\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)",
+        ),
+        (
+            "interface",
+            r"^\s*(?:export\s+)?interface\s+([A-Za-z_][A-Za-z0-9_]*)",
+        ),
+        (
+            "type",
+            r"^\s*(?:export\s+)?type\s+([A-Za-z_][A-Za-z0-9_]*)\s*=",
+        ),
+        (
+            "const",
+            r"^\s*(?:export\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=",
+        ),
+    ])
+});
+
+static GO_SYMBOL_TABLE: LazyLock<CompiledSymbolTable> = LazyLock::new(|| {
+    compile_symbol_table(&[
+        (
+            "function",
+            r"^\s*func\s+(?:\([^)]+\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+        ),
+        ("type", r"^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\s+"),
+    ])
+});
+
+fn symbol_table_for_path(path: &Path) -> Option<&'static CompiledSymbolTable> {
+    match language_for_path(path) {
+        "rust" => Some(&RUST_SYMBOL_TABLE),
+        "python" => Some(&PYTHON_SYMBOL_TABLE),
+        "javascript" | "typescript" => Some(&JS_TS_SYMBOL_TABLE),
+        "go" => Some(&GO_SYMBOL_TABLE),
+        _ => None,
+    }
+}
+
+fn push_line_symbols(
+    table: &CompiledSymbolTable,
+    locs: &mut [CaptureLocations],
+    line: &str,
+    line_no: usize,
+    out: &mut Vec<UltraFeatureSymbol>,
+) {
+    for ((kind, re), loc) in table.patterns.iter().zip(locs.iter_mut()) {
+        if let Some((start, end)) = re.captures_read(loc, line).and_then(|_| loc.get(1)) {
+            out.push(UltraFeatureSymbol {
+                name: line[start..end].into(),
+                kind: (*kind).into(),
+                line: line_no,
+            });
+        }
+    }
+}
+
+fn extract_symbols(path: &Path, content: &str) -> Vec<UltraFeatureSymbol> {
+    let Some(table) = symbol_table_for_path(path) else {
+        return Vec::new();
+    };
+    let mut locs: Vec<_> = table
+        .patterns
+        .iter()
+        .map(|(_, re)| re.capture_locations())
+        .collect();
     let mut out = Vec::new();
     for (idx, line) in content.lines().enumerate() {
-        for (kind, re) in &compiled {
-            if let Some(name) = re.captures(line).and_then(|caps| caps.get(1)) {
-                out.push(UltraFeatureSymbol {
-                    name: name.as_str().into(),
-                    kind: (*kind).into(),
-                    line: idx + 1,
-                });
-            }
+        if table.any.is_match(line) {
+            push_line_symbols(table, &mut locs, line, idx + 1, &mut out);
         }
     }
     out
@@ -1667,27 +1723,91 @@ fn save_stream_rules(state: &UltraFeatureState, rules: &[StreamRule]) -> Result<
     .map_err(io_err("write stream rules"))
 }
 
-fn evaluate_stream_rules(text: &str, rules: &[StreamRule]) -> Value {
+const STREAM_RULE_REGEX_CACHE_CAP: usize = 256;
+
+struct StreamRuleRegexCache {
+    entries: IndexMap<String, Option<Regex>>,
+    cap: usize,
+}
+
+impl StreamRuleRegexCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            entries: IndexMap::new(),
+            cap,
+        }
+    }
+
+    fn get(&self, pattern: &str) -> Option<&Option<Regex>> {
+        self.entries.get(pattern)
+    }
+
+    fn insert(&mut self, pattern: String, compiled: Option<Regex>) {
+        if self.entries.contains_key(&pattern) {
+            return;
+        }
+        if self.entries.len() >= self.cap {
+            self.entries.shift_remove_index(0);
+        }
+        self.entries.insert(pattern, compiled);
+    }
+}
+
+static STREAM_RULE_REGEX_CACHE: LazyLock<RwLock<StreamRuleRegexCache>> =
+    LazyLock::new(|| RwLock::new(StreamRuleRegexCache::new(STREAM_RULE_REGEX_CACHE_CAP)));
+
+fn next_stream_verdict(current: &'static str, effect: &str) -> &'static str {
+    match (current, effect) {
+        (_, "abort") | ("abort", _) => "abort",
+        (_, "retry") | ("retry", _) => "retry",
+        (_, "inject") | ("inject", _) => "inject",
+        _ => "warn",
+    }
+}
+
+fn compile_and_cache_stream_rule(
+    cache: &RwLock<StreamRuleRegexCache>,
+    pattern: &str,
+    text: &str,
+) -> bool {
+    let compiled = Regex::new(pattern).ok();
+    let matched = compiled.as_ref().is_some_and(|re| re.is_match(text));
+    cache
+        .write_or_recover()
+        .insert(pattern.to_owned(), compiled);
+    matched
+}
+
+fn evaluate_stream_rules_with_cache(
+    cache: &RwLock<StreamRuleRegexCache>,
+    text: &str,
+    rules: &[StreamRule],
+) -> Value {
+    let mut guard = cache.read_or_recover();
     let mut verdict = "allow";
     let mut matches = Vec::new();
     for rule in rules {
-        let Ok(re) = Regex::new(&rule.pattern) else {
-            continue;
+        let cached = guard
+            .get(&rule.pattern)
+            .map(|entry| entry.as_ref().is_some_and(|re| re.is_match(text)));
+        let matched = if let Some(matched) = cached {
+            matched
+        } else {
+            drop(guard);
+            let matched = compile_and_cache_stream_rule(cache, &rule.pattern, text);
+            guard = cache.read_or_recover();
+            matched
         };
-        if re.is_match(text) {
-            verdict = match (verdict, rule.effect.as_str()) {
-                (_, "abort") => "abort",
-                ("abort", _) => "abort",
-                (_, "retry") => "retry",
-                ("retry", _) => "retry",
-                (_, "inject") => "inject",
-                ("inject", _) => "inject",
-                _ => "warn",
-            };
+        if matched {
+            verdict = next_stream_verdict(verdict, &rule.effect);
             matches.push(json!(rule));
         }
     }
-    json!({"verdict":verdict,"matches":matches})
+    json!({"verdict": verdict, "matches": matches})
+}
+
+fn evaluate_stream_rules(text: &str, rules: &[StreamRule]) -> Value {
+    evaluate_stream_rules_with_cache(&STREAM_RULE_REGEX_CACHE, text, rules)
 }
 
 async fn advisor_watch(params: Value, state: &UltraFeatureState) -> Result<String, ToolError> {
@@ -2684,6 +2804,10 @@ fn shell_quote(input: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "ultra_features_regex_cache_tests.rs"]
+mod regex_cache_tests;
 
 #[cfg(all(test, any(coverage, feature = "coverage-gen")))]
 #[path = "ultra_features_coverage_gen.rs"]
