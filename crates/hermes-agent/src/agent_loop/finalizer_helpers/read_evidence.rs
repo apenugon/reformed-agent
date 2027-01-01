@@ -226,6 +226,14 @@ fn search_result_text(body: &str) -> Option<String> {
 }
 
 fn current_searches(messages: &[Message], root: &Path) -> Vec<SearchRecord> {
+    let has_search_result = messages
+        .iter()
+        .rev()
+        .take_while(|m| !is_turn_user_boundary(m))
+        .any(|m| m.role == MessageRole::Tool && m.name.as_deref() == Some("search_files"));
+    if !has_search_result {
+        return Vec::new();
+    }
     let mut searches = Vec::new();
     for (_, result_idx, args, body) in paired_turn_tool_calls(messages, "search_files") {
         if args["pattern"].as_str().is_none_or(|s| s.trim().is_empty()) {
@@ -367,13 +375,20 @@ fn mentions_delimited_path(text: &str, needle: &str) -> bool {
     })
 }
 
+fn normalize_source_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\\') {
+        std::borrow::Cow::Owned(text.replace("\\\\", "/").replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
 fn source_mentions_path(
-    text: &str,
+    norm_text: &str,
     source_dir: Option<&Path>,
     raw_path: &str,
     root: &Path,
 ) -> bool {
-    let norm_text = text.replace("\\\\", "/").replace('\\', "/");
     let norm_raw = raw_path.replace('\\', "/");
     let stripped = norm_raw.strip_prefix("./").unwrap_or(&norm_raw);
     let joined = root.join(raw_path);
@@ -394,7 +409,7 @@ fn source_mentions_path(
         .chain(std::iter::once(stripped))
         .chain(owned.iter().map(String::as_str))
         .filter(|c| !c.is_empty())
-        .any(|c| mentions_delimited_path(&norm_text, c))
+        .any(|c| mentions_delimited_path(norm_text, c))
 }
 
 fn linked_read_sources<'a>(
@@ -404,7 +419,7 @@ fn linked_read_sources<'a>(
     search_scopes: &[PathBuf],
     needs_search: bool,
     root: &Path,
-) -> Vec<(usize, Option<PathBuf>, &'a str)> {
+) -> Vec<(usize, Option<PathBuf>, std::borrow::Cow<'a, str>)> {
     let mut sources = Vec::new();
     if needs_search {
         for scope in search_scopes {
@@ -412,14 +427,14 @@ fn linked_read_sources<'a>(
                 searches
                     .iter()
                     .filter(|s| s.path.as_ref() == Some(scope))
-                    .map(|s| (s.result_idx, s.path.clone(), s.text.as_str())),
+                    .map(|s| (s.result_idx, s.path.clone(), normalize_source_text(&s.text))),
             );
         }
         if search_scopes.is_empty() {
             sources.extend(
                 searches
                     .iter()
-                    .map(|s| (s.result_idx, s.path.clone(), s.text.as_str())),
+                    .map(|s| (s.result_idx, s.path.clone(), normalize_source_text(&s.text))),
             );
         }
     }
@@ -430,7 +445,7 @@ fn linked_read_sources<'a>(
             if let ReadEvidence::Text(_, result_idx, text)
             | ReadEvidence::Structured(result_idx, text) = &record.evidence
             {
-                sources.push((*result_idx, dir.clone(), text.as_str()));
+                sources.push((*result_idx, dir.clone(), normalize_source_text(text)));
             }
         }
     }
@@ -458,9 +473,9 @@ fn linked_read_supported(
             return false;
         };
         (!needs_search || searches_precede_call(searches, search_scopes, call_idx))
-            && sources.iter().any(|(result_idx, dir, text)| {
+            && sources.iter().any(|(result_idx, dir, norm_text)| {
                 *result_idx < call_idx
-                    && source_mentions_path(text, dir.as_deref(), &record.raw_path, root)
+                    && source_mentions_path(norm_text, dir.as_deref(), &record.raw_path, root)
             })
     })
 }
