@@ -352,8 +352,10 @@ mod finalizer_focus_tests {
         let mut bad_args_full = bad_args;
         bad_args_full.extend(read("r1", "/work/report-b.txt", "result=ACORN\n"));
         assert!(retry(&bad_args_full, "ACORN"));
+    }
 
-        // Unfamiliar `if` condition must not allow a fallback without both files.
+    #[test]
+    fn unfamiliar_conditional_read_still_retries() {
         let unfamiliar = lookup(
             "Use read_file on live.cfg. If outdated, read old.cfg. Return only the region.",
             "live.cfg",
