@@ -103,68 +103,25 @@ impl ChronoVmBackend {
     /// - `CHRONOVM_IMAGE` (defaults to `ubuntu-24.04`)
     /// - `CHRONOVM_VCPUS` (defaults to `4`, clamped to `1..=32`)
     /// - `CHRONOVM_MEM_MIB` (defaults to `2048`, clamped to `256..=65536`)
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         base_url: Option<String>,
         api_key: Option<String>,
         sandbox_id: Option<String>,
-        image: Option<String>,
-        vcpus: Option<u32>,
-        mem_mib: Option<u32>,
         default_timeout: u64,
         max_output_size: usize,
     ) -> Self {
-        let base_url_raw = base_url
-            .or_else(|| std::env::var("CHRONOVM_BASE_URL").ok())
-            .filter(|v| !v.trim().is_empty())
+        let base_url_raw = non_empty_or_env(base_url, "CHRONOVM_BASE_URL")
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_owned());
-        let base_url = validate_base_url(&base_url_raw);
-
-        let api_key = api_key
-            .or_else(|| std::env::var("CHRONOVM_API_KEY").ok())
-            .filter(|v| !v.trim().is_empty());
-
-        let sandbox_id_raw = sandbox_id
-            .or_else(|| std::env::var("CHRONOVM_SANDBOX_ID").ok())
-            .filter(|v| !v.trim().is_empty());
-
-        let (ownership, attached, invalid_sandbox_id) = match sandbox_id_raw {
-            Some(raw) => match validate_sandbox_id(&raw) {
-                Ok(id) => (SandboxOwnership::Attached(id), true, None),
-                Err(msg) => (SandboxOwnership::Owned(None), true, Some(msg)),
-            },
-            None => (SandboxOwnership::Owned(None), false, None),
-        };
-
-        let image = image
-            .or_else(|| std::env::var("CHRONOVM_IMAGE").ok())
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_IMAGE.to_owned());
-
-        let vcpus = vcpus
-            .or_else(|| {
-                std::env::var("CHRONOVM_VCPUS")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<u32>().ok())
-            })
-            .unwrap_or(DEFAULT_VCPUS)
-            .clamp(1, 32);
-
-        let mem_mib = mem_mib
-            .or_else(|| {
-                std::env::var("CHRONOVM_MEM_MIB")
-                    .ok()
-                    .and_then(|v| v.trim().parse::<u32>().ok())
-            })
-            .unwrap_or(DEFAULT_MEM_MIB)
-            .clamp(256, 65_536);
+        let (ownership, attached, invalid_sandbox_id) =
+            resolve_ownership(non_empty_or_env(sandbox_id, "CHRONOVM_SANDBOX_ID"));
 
         Self {
-            base_url,
-            api_key,
-            image,
-            vcpus,
-            mem_mib,
+            base_url: validate_base_url(&base_url_raw),
+            api_key: non_empty_or_env(api_key, "CHRONOVM_API_KEY"),
+            image: non_empty_or_env(None, "CHRONOVM_IMAGE")
+                .unwrap_or_else(|| DEFAULT_IMAGE.to_owned()),
+            vcpus: env_u32("CHRONOVM_VCPUS", DEFAULT_VCPUS).clamp(1, 32),
+            mem_mib: env_u32("CHRONOVM_MEM_MIB", DEFAULT_MEM_MIB).clamp(256, 65_536),
             default_timeout,
             max_output_size,
             sandbox: Mutex::new(ownership),
@@ -175,6 +132,22 @@ impl ChronoVmBackend {
                 .build()
                 .expect("initialise ChronoVM HTTP client"),
         }
+    }
+
+    /// Override the rootfs image used when creating sandboxes on demand.
+    pub fn with_image(mut self, image: impl Into<String>) -> Self {
+        let image = image.into();
+        if !image.trim().is_empty() {
+            self.image = image;
+        }
+        self
+    }
+
+    /// Override vCPU count and memory (MiB) used when creating sandboxes on demand.
+    pub fn with_resources(mut self, vcpus: u32, mem_mib: u32) -> Self {
+        self.vcpus = vcpus.clamp(1, 32);
+        self.mem_mib = mem_mib.clamp(256, 65_536);
+        self
     }
 
     /// Returns `true` if this backend was configured to attach to an existing
@@ -340,20 +313,52 @@ impl ChronoVmBackend {
     }
 }
 
-fn validate_base_url(raw: &str) -> Result<Url, &'static str> {
-    let url = Url::parse(raw.trim()).map_err(|_| "Invalid ChronoVM base URL")?;
-    let loopback = url.host_str().is_some_and(|host| {
+fn non_empty_or_env(explicit: Option<String>, env_var: &str) -> Option<String> {
+    explicit
+        .or_else(|| std::env::var(env_var).ok())
+        .filter(|v| !v.trim().is_empty())
+}
+
+fn env_u32(env_var: &str, default: u32) -> u32 {
+    std::env::var(env_var)
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(default)
+}
+
+fn resolve_ownership(raw: Option<String>) -> (SandboxOwnership, bool, Option<&'static str>) {
+    match raw {
+        Some(id_raw) => match validate_sandbox_id(&id_raw) {
+            Ok(id) => (SandboxOwnership::Attached(id), true, None),
+            Err(msg) => (SandboxOwnership::Owned(None), true, Some(msg)),
+        },
+        None => (SandboxOwnership::Owned(None), false, None),
+    }
+}
+
+fn is_loopback_host(url: &Url) -> bool {
+    url.host_str().is_some_and(|host| {
         host.trim_matches(['[', ']'])
             .parse::<IpAddr>()
             .is_ok_and(|address| address.is_loopback())
-    });
-    if url.host_str().is_none()
-        || !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
+    })
+}
+
+fn has_allowed_scheme(url: &Url) -> bool {
+    url.scheme() == "https" || (url.scheme() == "http" && is_loopback_host(url))
+}
+
+fn has_clean_url_parts(url: &Url) -> bool {
+    url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
+fn validate_base_url(raw: &str) -> Result<Url, &'static str> {
+    let url = Url::parse(raw.trim()).map_err(|_| "Invalid ChronoVM base URL")?;
+    if !has_allowed_scheme(&url) || !has_clean_url_parts(&url) {
         return Err(
             "ChronoVM base URL must be HTTPS, or HTTP on loopback, without user information, query or fragment",
         );
@@ -574,6 +579,42 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+fn decode_b64_byte(b: u8) -> Result<u8, &'static str> {
+    match b {
+        b'A'..=b'Z' => Ok(b - b'A'),
+        b'a'..=b'z' => Ok(b - b'a' + 26),
+        b'0'..=b'9' => Ok(b - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err("invalid base64 character"),
+    }
+}
+
+fn decode_b64_quad(quad: &[u8; 4], out: &mut Vec<u8>) -> Result<(), &'static str> {
+    let mut vals = [0u8; 4];
+    let mut pad = 0usize;
+    for (i, &b) in quad.iter().enumerate() {
+        if b == b'=' {
+            pad += 1;
+        } else if pad > 0 {
+            return Err("unexpected non-padding byte after '='");
+        } else {
+            vals[i] = decode_b64_byte(b)?;
+        }
+    }
+    if pad > 2 {
+        return Err("invalid base64 padding");
+    }
+    out.push((vals[0] << 2) | (vals[1] >> 4));
+    if pad < 2 {
+        out.push((vals[1] << 4) | (vals[2] >> 2));
+    }
+    if pad == 0 {
+        out.push((vals[2] << 6) | vals[3]);
+    }
+    Ok(())
+}
+
 fn base64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
     let filtered: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if !filtered.len().is_multiple_of(4) {
@@ -581,35 +622,7 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
     }
     let mut out = Vec::with_capacity((filtered.len() / 4) * 3);
     for quad in filtered.as_chunks::<4>().0 {
-        let mut vals = [0u8; 4];
-        let mut pad = 0usize;
-        for (i, &b) in quad.iter().enumerate() {
-            if b == b'=' {
-                pad += 1;
-                vals[i] = 0;
-            } else if pad > 0 {
-                return Err("unexpected non-padding byte after '='");
-            } else {
-                vals[i] = match b {
-                    b'A'..=b'Z' => b - b'A',
-                    b'a'..=b'z' => b - b'a' + 26,
-                    b'0'..=b'9' => b - b'0' + 52,
-                    b'+' => 62,
-                    b'/' => 63,
-                    _ => return Err("invalid base64 character"),
-                };
-            }
-        }
-        if pad > 2 {
-            return Err("invalid base64 padding");
-        }
-        out.push((vals[0] << 2) | (vals[1] >> 4));
-        if pad < 2 {
-            out.push((vals[1] << 4) | (vals[2] >> 2));
-        }
-        if pad == 0 {
-            out.push((vals[2] << 6) | vals[3]);
-        }
+        decode_b64_quad(quad, &mut out)?;
     }
     Ok(out)
 }

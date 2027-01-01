@@ -84,9 +84,6 @@ fn attached_backend(listener: &TcpListener, max_output_size: usize) -> ChronoVmB
         Some(format!("http://{address}")),
         Some("cvm_fixture_secret_key".into()),
         Some("sbx-attached-1".into()),
-        None,
-        None,
-        None,
         15,
         max_output_size,
     )
@@ -98,12 +95,11 @@ fn created_backend(listener: &TcpListener, max_output_size: usize) -> ChronoVmBa
         Some(format!("http://{address}")),
         Some("cvm_fixture_secret_key".into()),
         None,
-        Some("ubuntu-24.04".into()),
-        Some(4),
-        Some(2048),
         15,
         max_output_size,
     )
+    .with_image("ubuntu-24.04")
+    .with_resources(4, 2048)
 }
 
 #[tokio::test]
@@ -362,9 +358,6 @@ async fn rejects_unsupported_background_pty_and_bad_config_without_local_fallbac
         Some("http://example.com".into()),
         Some("cvm_super_secret_token".into()),
         Some("sbx-1".into()),
-        None,
-        None,
-        None,
         10,
         1024,
     );
