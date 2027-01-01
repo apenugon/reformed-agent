@@ -105,16 +105,23 @@ async fn respond_chunked(listener: &TcpListener, status: &str, chunks: &[&str]) 
 }
 
 /// Accepts one `/exec` HTTP request on `listener` and executes its `command`
-/// locally with `sh -c` so tests can verify the exact in-sandbox shell logic
-/// (paged reads, invalid UTF-8 outside page, read errors, write/exists) offline.
-async fn respond_by_running_sh(listener: &TcpListener) -> (Request, usize) {
+/// locally with `sh -c` in `cwd` so tests can verify the exact in-sandbox shell
+/// logic (paged reads, relative/atomic writes, failed cd, read errors) offline.
+async fn respond_by_running_sh_in(
+    listener: &TcpListener,
+    cwd: &std::path::Path,
+) -> (Request, usize) {
     timeout(Duration::from_secs(5), async {
         let (socket, _) = listener.accept().await.unwrap();
         let mut stream = BufReader::new(socket);
         let req = read_request(&mut stream).await;
         let req_json: Value = serde_json::from_slice(&req.body).unwrap();
         let cmd = req_json["command"].as_str().unwrap();
-        let out = Command::new("sh").args(["-c", cmd]).output().unwrap();
+        let out = Command::new("sh")
+            .args(["-c", cmd])
+            .current_dir(cwd)
+            .output()
+            .unwrap();
         let payload = json!({
             "daemon": {
                 "exit_code": out.status.code().unwrap_or(1),
@@ -248,7 +255,7 @@ async fn executes_attached_sandbox_for_nested_and_flat_exit_codes_and_rejects_mi
 }
 
 #[tokio::test]
-async fn enforces_output_limits_and_bounds_http_responses_before_buffering() {
+async fn enforces_output_limits_allows_escaped_output_and_bounds_http_responses() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backend = backend(&listener, 10);
 
@@ -259,13 +266,19 @@ async fn enforces_output_limits_and_bounds_http_responses_before_buffering() {
             r#"{"daemon":{"exit_code":2,"clean_stdout":"abcdefg😀xyz","stderr":"123456789"}}"#,
         )
         .await;
-        // 1. Oversized Content-Length rejected upfront.
+        // Heavily JSON-escaped output (10 NULs -> 60 JSON bytes, 6x max_output_size) is accepted.
+        let escaped = format!(
+            r#"{{"daemon":{{"exit_code":0,"clean_stdout":"{}","stderr":""}}}}"#,
+            r"\u0000".repeat(10)
+        );
+        let r_esc = respond(&listener, "200 OK", &escaped).await;
+        // Oversized Content-Length (> 6 * max_output_size + 16 KiB) rejected upfront.
         let huge = format!(
             r#"{{"daemon":{{"exit_code":0,"clean_stdout":"{}","stderr":""}}}}"#,
             "x".repeat(40 * 1024)
         );
         let r2 = respond(&listener, "200 OK", &huge).await;
-        // 2. Oversized chunked response (no Content-Length) rejected while streaming.
+        // Oversized chunked response (no Content-Length) rejected while streaming.
         let big_chunk = "y".repeat(12 * 1024);
         let r3 = respond_chunked(
             &listener,
@@ -278,7 +291,7 @@ async fn enforces_output_limits_and_bounds_http_responses_before_buffering() {
             ],
         )
         .await;
-        (r1, r2, r3)
+        (r1, r_esc, r2, r3)
     });
 
     let output = backend
@@ -289,6 +302,13 @@ async fn enforces_output_limits_and_bounds_http_responses_before_buffering() {
     assert_eq!(output.stdout, "abcdefg");
     assert_eq!(output.stderr, "123");
     assert!(output.stdout.len() + output.stderr.len() <= 10);
+
+    let esc_out = backend
+        .execute_command("nuls", None, None, false, false)
+        .await
+        .unwrap();
+    assert_eq!(esc_out.exit_code, 0);
+    assert_eq!(esc_out.stdout.len(), 10);
 
     let oversized_len = backend
         .execute_command("huge-len", None, None, false, false)
@@ -355,6 +375,8 @@ async fn maps_http_408_504_and_client_deadline_to_timeout_error() {
 #[cfg(unix)]
 #[tokio::test]
 async fn paged_reads_select_in_sandbox_preserve_failures_and_ignore_outside_invalid_utf8() {
+    use std::os::unix::fs::PermissionsExt;
+
     let dir = tempfile::tempdir().unwrap();
     let large_path = dir.path().join("large_mixed.bin");
     let mut raw = Vec::new();
@@ -365,8 +387,9 @@ async fn paged_reads_select_in_sandbox_preserve_failures_and_ignore_outside_inva
             format!("padding-line-{i:04}-0123456789abcdef0123456789abcdef\n").as_bytes(),
         );
     }
-    // Requested page at 0-based lines 400..402.
-    raw.extend_from_slice(b"target-line-alpha\n");
+    // Requested page at 0-based lines 400..403 includes CRLF and a blank line.
+    raw.extend_from_slice(b"target-line-alpha\r\n");
+    raw.extend_from_slice(b"\r\n");
     raw.extend_from_slice(b"target-line-beta\n");
     // Invalid UTF-8 after requested page + >40 KiB padding.
     raw.extend_from_slice(b"\xff\xfe bad-suffix-line\n");
@@ -378,53 +401,70 @@ async fn paged_reads_select_in_sandbox_preserve_failures_and_ignore_outside_inva
     std::fs::write(&large_path, &raw).unwrap();
     assert!(raw.len() > 40 * 1024);
 
+    let exact_path = dir.path().join("exact.txt");
+    std::fs::write(&exact_path, "first\r\nsecond\n").unwrap();
+
+    let ro_dir = dir.path().join("readonly");
+    std::fs::create_dir(&ro_dir).unwrap();
+    let protected_path = ro_dir.join("keep.txt");
+    std::fs::write(&protected_path, "original-bytes").unwrap();
+    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
     let missing_path = dir.path().join("does-not-exist.txt");
     let out_path = dir.path().join("sub").join("written.txt");
     let missing_dir = dir.path().join("no-such-workdir");
     let touched_marker = dir.path().join("should-not-exist");
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    // Small max_output_size proves the full >40 KiB file was never transferred.
     let backend = backend(&listener, 1024);
+    let cwd = dir.path().to_path_buf();
 
     let server = tokio::spawn(async move {
         let mut sizes = Vec::new();
-        for _ in 0..9 {
-            let (_req, len) = respond_by_running_sh(&listener).await;
+        for _ in 0..12 {
+            let (_req, len) = respond_by_running_sh_in(&listener, &cwd).await;
             sizes.push(len);
         }
         sizes
     });
 
-    // 1. Small page from large file with invalid UTF-8 outside page succeeds with tiny payload.
+    // 1. Small page from large file (with CRLF, blank line & invalid UTF-8 outside page)
+    // joins selected lines with a single LF and transfers a tiny payload.
     let page = backend
-        .read_file(large_path.to_str().unwrap(), Some(400), Some(2))
+        .read_file(large_path.to_str().unwrap(), Some(400), Some(3))
         .await
         .unwrap();
-    assert_eq!(page, "target-line-alpha\ntarget-line-beta\n");
+    assert_eq!(page, "target-line-alpha\n\ntarget-line-beta");
 
-    // 2. Zero limit returns empty string on existing file.
+    // 2. Unpaged read preserves exact text (including CRLF and trailing newline).
+    let exact = backend
+        .read_file(exact_path.to_str().unwrap(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(exact, "first\r\nsecond\n");
+
+    // 3. Zero limit returns empty string on existing file.
     let zero = backend
         .read_file(large_path.to_str().unwrap(), Some(0), Some(0))
         .await
         .unwrap();
     assert!(zero.is_empty());
 
-    // 3. Zero limit on missing file still preserves read failure.
+    // 4. Zero limit on missing file still preserves read failure.
     let missing_zero = backend
         .read_file(missing_path.to_str().unwrap(), Some(0), Some(0))
         .await
         .unwrap_err();
     assert!(matches!(missing_zero, AgentError::Io(_)));
 
-    // 4. Paged read on missing file preserves failure.
+    // 5. Paged read on missing file preserves failure.
     let missing_page = backend
         .read_file(missing_path.to_str().unwrap(), Some(0), Some(2))
         .await
         .unwrap_err();
     assert!(matches!(missing_page, AgentError::Io(_)));
 
-    // 5. Invalid UTF-8 inside the requested page fails with a UTF-8 error.
+    // 6. Invalid UTF-8 inside the requested page fails with a UTF-8 error.
     let bad_utf8 = backend
         .read_file(large_path.to_str().unwrap(), Some(0), Some(1))
         .await
@@ -432,7 +472,7 @@ async fn paged_reads_select_in_sandbox_preserve_failures_and_ignore_outside_inva
     assert!(matches!(bad_utf8, AgentError::Io(_)));
     assert!(bad_utf8.to_string().contains("UTF-8"));
 
-    // 6-8. Atomic write_file + file_exists (present & missing).
+    // 7. Nested atomic write_file + file_exists (present & missing).
     backend
         .write_file(out_path.to_str().unwrap(), "hello 'world'\n")
         .await
@@ -450,7 +490,28 @@ async fn paged_reads_select_in_sandbox_preserve_failures_and_ignore_outside_inva
         .await
         .unwrap());
 
-    // 9. Failed workdir cd must abort before running compound commands (`;`).
+    // 8. Relative bare filename stages beside destination (`.`), not `/`.
+    backend
+        .write_file("notes.txt", "relative-ok\n")
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("notes.txt")).unwrap(),
+        "relative-ok\n"
+    );
+
+    // 9. Failed replacement in a read-only directory leaves original bytes intact.
+    let fail_write = backend
+        .write_file(protected_path.to_str().unwrap(), "corrupted")
+        .await
+        .unwrap_err();
+    assert!(matches!(fail_write, AgentError::Io(_)));
+    assert_eq!(
+        std::fs::read_to_string(&protected_path).unwrap(),
+        "original-bytes"
+    );
+
+    // 10. Failed workdir cd must abort before running compound commands (`;`).
     let bad_cd = backend
         .execute_command(
             &format!("echo ready; touch {}", touched_marker.display()),
@@ -470,6 +531,9 @@ async fn paged_reads_select_in_sandbox_preserve_failures_and_ignore_outside_inva
         "expected small page transfer, got {} bytes",
         sizes[0]
     );
+
+    // Restore permissions so tempdir cleanup succeeds cleanly.
+    let _ = std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755));
 }
 
 #[tokio::test]

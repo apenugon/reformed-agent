@@ -123,9 +123,10 @@ impl ChronoVmBackend {
     }
 
     fn max_response_bytes(&self) -> usize {
-        // Account for base64 expansion (~4/3x) plus JSON envelope overhead.
+        // Account for worst-case JSON escaping (up to 6x for control/NUL bytes)
+        // plus JSON envelope overhead.
         self.max_output_size
-            .saturating_mul(2)
+            .saturating_mul(6)
             .saturating_add(RESPONSE_ENVELOPE_OVERHEAD)
     }
 
@@ -207,7 +208,8 @@ fn build_exec_url(base_url: &str, sandbox_id: Option<&str>) -> Result<Url, &'sta
 
 fn parent_dir(path: &str) -> &str {
     match path.rfind('/') {
-        Some(0) | None => "/",
+        None => ".",
+        Some(0) => "/",
         Some(idx) => &path[..idx],
     }
 }
@@ -229,16 +231,23 @@ fn paged_read_command(path: &str, offset: Option<u64>, limit: Option<u64>) -> St
         return format!("[ ! -d {quoted} ] && head -c 0 {quoted}");
     }
     if offset.is_none() && limit.is_none() {
-        return format!("[ ! -d {quoted} ] && base64 {quoted}");
+        return format!("[ ! -d {quoted} ] && base64 < {quoted}");
     }
     let start = offset.unwrap_or(0).saturating_add(1);
-    let range = match limit {
-        Some(n) => format!("{start},{}p", start.saturating_add(n - 1)),
+    let sed_expr = match limit {
+        Some(n) => {
+            let end = start.saturating_add(n - 1);
+            if end < u64::MAX {
+                format!("{start},{end}p;{end}q")
+            } else {
+                format!("{start},{end}p")
+            }
+        }
         None => format!("{start},$p"),
     };
     format!(
         "[ ! -d {quoted} ] && tmp=$(mktemp) && trap 'rm -f -- \"$tmp\"' EXIT && \
-         sed -n '{range}' {quoted} > \"$tmp\" && base64 \"$tmp\""
+         sed -n '{sed_expr}' {quoted} > \"$tmp\" && base64 < \"$tmp\""
     )
 }
 
@@ -399,19 +408,26 @@ impl TerminalBackend for ChronoVmBackend {
         let bytes = BASE64
             .decode(cleaned.as_bytes())
             .map_err(|_| AgentError::Io("ChronoVM read_file returned invalid base64".into()))?;
-        String::from_utf8(bytes)
-            .map_err(|_| AgentError::Io(format!("ChronoVM file '{path}' is not valid UTF-8")))
+        let text = String::from_utf8(bytes)
+            .map_err(|_| AgentError::Io(format!("ChronoVM file '{path}' is not valid UTF-8")))?;
+        if offset.is_none() && limit.is_none() {
+            return Ok(text);
+        }
+        Ok(text.lines().collect::<Vec<_>>().join("\n"))
     }
 
     async fn write_file(&self, path: &str, content: &str) -> Result<(), AgentError> {
         let encoded = BASE64.encode(content.as_bytes());
         let parent_raw = parent_dir(path);
-        let parent = shell::quote_path(parent_raw);
-        let tmp_template = shell::quote_path(&format!("{parent_raw}/.chronovm-tmp.XXXXXX"));
-        let target = shell::quote_path(path);
+        let mkdir_prefix = if parent_raw == "." || parent_raw == "/" {
+            String::new()
+        } else {
+            format!("mkdir -p {} && ", shell::quote_path(parent_raw))
+        };
+        let write_script = shell::write_command(path, content.len());
         let cmd = format!(
-            "mkdir -p {parent} && tmp=$(mktemp {tmp_template}) && trap 'rm -f -- \"$tmp\"' EXIT && \
-             printf '%s' {} | base64 -d > \"$tmp\" && mv -f -- \"$tmp\" {target}",
+            "{mkdir_prefix}dec=$(mktemp) && trap 'rm -f -- \"$dec\"' EXIT && \
+             printf '%s' {} | base64 -d > \"$dec\" && ({write_script}) < \"$dec\"",
             shell::quote(&encoded),
         );
         let output = self.exec_raw(&cmd, self.default_timeout.max(1)).await?;
@@ -428,5 +444,35 @@ impl TerminalBackend for ChronoVmBackend {
         let cmd = format!("test -e {}", shell::quote_path(path));
         let output = self.exec_raw(&cmd, self.default_timeout.max(1)).await?;
         Ok(output.exit_code == 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_exec_url_rejects_missing_sandbox_id() {
+        let err = build_exec_url("https://chronovm.com", None).unwrap_err();
+        assert!(err.contains("CHRONOVM_SANDBOX_ID"));
+        let empty = build_exec_url("https://chronovm.com", Some("   ")).unwrap_err();
+        assert!(empty.contains("CHRONOVM_SANDBOX_ID"));
+    }
+
+    #[test]
+    fn parent_dir_distinguishes_relative_root_and_nested_paths() {
+        assert_eq!(parent_dir("notes.txt"), ".");
+        assert_eq!(parent_dir("/notes.txt"), "/");
+        assert_eq!(parent_dir("sub/notes.txt"), "sub");
+        assert_eq!(parent_dir("/a/b/notes.txt"), "/a/b");
+    }
+
+    #[test]
+    fn paged_read_command_quits_early_for_finite_limits_and_uses_stdin_redirection() {
+        let cmd = paged_read_command("/workspace/huge.log", Some(10), Some(3));
+        assert!(cmd.contains("sed -n '11,13p;13q'"));
+        assert!(cmd.contains("base64 < \"$tmp\""));
+        let unpaged = paged_read_command("/workspace/plain.txt", None, None);
+        assert!(unpaged.contains("base64 < /workspace/plain.txt"));
     }
 }
