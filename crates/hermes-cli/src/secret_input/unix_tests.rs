@@ -19,6 +19,20 @@ use super::{
     ARMING, DISARMING, IDLE, SAVED_FD, STATE, STATE_MASK,
 };
 
+const _: () = assert!(
+    STATE_MASK != 0
+        && IDLE == 0
+        && ARMING != 0
+        && ACTIVE != 0
+        && DISARMING != 0
+        && ARMING != ACTIVE
+        && ARMING != DISARMING
+        && ACTIVE != DISARMING
+        && (ARMING & STATE_MASK) == ARMING
+        && (ACTIVE & STATE_MASK) == ACTIVE
+        && (DISARMING & STATE_MASK) == DISARMING
+);
+
 const CHILD_ENV: &str = "REFORMED_SECRET_ECHO_CHILD";
 const READY_LINE: &str = "READY_SECRET_ECHO";
 const SENTINEL_ERRNO: libc::c_int = libc::EIO;
