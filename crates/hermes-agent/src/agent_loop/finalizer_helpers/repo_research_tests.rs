@@ -431,5 +431,22 @@ mod requested_read_tests {
         ));
         nested.extend(read("r1", "/work/routes/report-b.txt", "result=ACORN\n"));
         assert!(!retry(&nested, "ACORN"));
+
+        let verb_pat_prompt = "Use search_files with pattern read in /work/routes. Use read_file on the report it points to. Return only the code.";
+        let mut verb_pat = vec![Message::user(verb_pat_prompt)];
+        verb_pat.extend(search(
+            "s1",
+            "read",
+            Some("/work/routes"),
+            json!({"result": "read -> /work/report-b.txt"}),
+        ));
+        verb_pat.extend(read("r1", "/work/report-b.txt", "result=ACORN\n"));
+        assert!(!retry(&verb_pat, "ACORN"));
+
+        let row_prompt = "Use read_file on /work/index.txt for record 412. Read the report it points to. Return only the code.";
+        let mut multi_row = lookup(row_prompt, "/work/index.txt", "412=/work/a.txt\n");
+        multi_row.extend(read("r2", "/work/a.txt", "412,CEDAR\n413,MAPLE\n"));
+        assert!(retry(&multi_row, "MAPLE"));
+        assert!(!retry(&multi_row, "CEDAR"));
     }
 }

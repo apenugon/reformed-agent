@@ -16,11 +16,20 @@ fn clause_before(user: &str, at: usize) -> &str {
 
 fn clause_is_search_scope(clause: &str) -> bool {
     let mut last_is_search = false;
+    let mut skip_pattern_value = false;
     for word in clause.split_whitespace() {
         let w = word
             .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_')
             .to_ascii_lowercase();
-        if matches!(
+        if skip_pattern_value {
+            if !matches!(w.as_str(), "is" | "of") {
+                skip_pattern_value = false;
+            }
+            continue;
+        }
+        if w == "pattern" {
+            skip_pattern_value = true;
+        } else if matches!(
             w.as_str(),
             "search_files" | "search" | "searching" | "grep" | "grepping"
         ) {
@@ -403,10 +412,14 @@ fn linked_read_sources<'a>(
 fn linked_read_call_idx(ctx: &ReadMatchCtx<'_>, record: &ReadRecord) -> Option<usize> {
     match &record.evidence {
         ReadEvidence::Matching(call_idx) => Some(*call_idx),
-        ReadEvidence::Text(call_idx, _, text) if !ctx.lookup_keys.is_empty() => ctx
-            .value
-            .is_some_and(|answer| read_contains_value_only(answer, text))
-            .then_some(*call_idx),
+        ReadEvidence::Text(call_idx, _, text) if !ctx.lookup_keys.is_empty() => {
+            let key_in_report = ctx.lookup_keys.iter().any(|k| mentions_lookup_key(text, k));
+            (!key_in_report
+                && ctx
+                    .value
+                    .is_some_and(|answer| read_contains_value_only(answer, text)))
+            .then_some(*call_idx)
+        }
         _ => None,
     }
 }
