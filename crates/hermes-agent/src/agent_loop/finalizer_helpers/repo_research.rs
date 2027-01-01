@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: MIT
 // See LICENSE and NOTICE for copyright notices and Reformed Agent attribution.
 
+fn is_ticket_code_anchor(token: &str) -> bool {
+    token.contains('-')
+        && !is_read_version(token)
+        && token.bytes().any(|b| b.is_ascii_uppercase())
+        && token.bytes().any(|b| b.is_ascii_digit())
+}
+
 fn is_explicit_task_anchor(token: &str, token_lc: &str) -> bool {
     const PLATFORMS: &[&str] = &[
         "gmail",
@@ -16,11 +23,12 @@ fn is_explicit_task_anchor(token: &str, token_lc: &str) -> bool {
         || token.starts_with("https://")
         || token.contains(".rs")
         || token.contains(".py")
+        || is_ticket_code_anchor(token)
         || PLATFORMS.iter().any(|needle| token_lc.contains(needle))
 }
 
 fn explicit_task_anchors(messages: &[Message]) -> Vec<String> {
-    let Some(user) = latest_user_content(messages) else {
+    let Some(user) = latest_real_user_content(messages) else {
         return Vec::new();
     };
     let mut anchors = Vec::new();
@@ -247,7 +255,7 @@ fn evaluate_read_targets(
 // Match a read to its result in this turn. A reply can cite the requested
 // file by name, or give just the value the user requested from it.
 fn answer_matches_requested_read(messages: &[Message], answer: &str, anchors: &[String]) -> bool {
-    let user = latest_user_content(messages).unwrap_or_default();
+    let user = latest_real_user_content(messages).unwrap_or_default();
     let cite_file = anchors == ["read_file"];
     let value = requested_read_value(&user, answer);
     if !cite_file && value.is_none() {

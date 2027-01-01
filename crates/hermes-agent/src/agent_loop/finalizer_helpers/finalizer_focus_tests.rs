@@ -4,7 +4,7 @@
 mod finalizer_focus_tests {
     use super::{
         detect_web_research_intent, explicit_task_anchors, finalizer_task_focus_requires_retry,
-        latest_user_content, Message, ToolCall,
+        latest_real_user_content, Message, ToolCall,
     };
     use hermes_core::FunctionCall;
     use serde_json::json;
@@ -77,7 +77,10 @@ mod finalizer_focus_tests {
                 Message::system("[SYSTEM] retry"),
                 Message::user(synthetic),
             ];
-            assert_eq!(latest_user_content(&messages).as_deref(), Some("Say OK."));
+            assert_eq!(
+                latest_real_user_content(&messages).as_deref(),
+                Some("Say OK.")
+            );
             assert!(!detect_web_research_intent(&messages), "{synthetic}");
             assert!(explicit_task_anchors(&messages).is_empty(), "{synthetic}");
             assert!(!retry(&messages, "OK"), "{synthetic}");
@@ -121,12 +124,16 @@ mod finalizer_focus_tests {
             assert!(explicit_task_anchors(&messages).is_empty(), "{prompt}");
             assert!(!retry(&messages, "OK"), "{prompt}");
         }
-        let anchored = [Message::user("Check crates/hermes-agent/src/lib.rs")];
+        let anchored = [Message::user(
+            "Check crates/hermes-agent/src/lib.rs and U1-abc",
+        )];
         assert_eq!(
             explicit_task_anchors(&anchored),
-            vec!["crates/hermes-agent/src/lib.rs"]
+            vec!["crates/hermes-agent/src/lib.rs", "u1-abc"]
         );
         assert!(retry(&anchored, "OK"));
+        let version_only = [Message::user("Use V1.2.3-rc.1 and reply OK.")];
+        assert!(explicit_task_anchors(&version_only).is_empty());
     }
 
     #[test]
@@ -146,7 +153,7 @@ mod finalizer_focus_tests {
             r#"{"error":"read failed"}"#,
             r#"{"status":"failed"}"#,
             r#"{"success":false}"#,
-            r#"{"result":"[... truncated 50 characters ...]"}"#,
+            r#"{"result":"[cut]"}"#,
             "true",
         ] {
             messages[4].content = Some(body.into());

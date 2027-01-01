@@ -39,19 +39,32 @@ fn is_synthetic_finalizer_retry_prompt(content: &str) -> bool {
     )
 }
 
+fn latest_real_user_content(messages: &[Message]) -> Option<std::borrow::Cow<'_, str>> {
+    latest_prompt_text_filtered(messages, ImageMarkers::Omit, true)
+}
+
 fn latest_prompt_text(
     messages: &[Message],
     markers: ImageMarkers,
+) -> Option<std::borrow::Cow<'_, str>> {
+    latest_prompt_text_filtered(messages, markers, false)
+}
+
+fn latest_prompt_text_filtered(
+    messages: &[Message],
+    markers: ImageMarkers,
+    skip_synthetic_retries: bool,
 ) -> Option<std::borrow::Cow<'_, str>> {
     let content = messages
         .iter()
         .rev()
         .find(|m| {
             matches!(m.role, hermes_core::MessageRole::User)
-                && !m
-                    .content
-                    .as_deref()
-                    .is_some_and(is_synthetic_finalizer_retry_prompt)
+                && (!skip_synthetic_retries
+                    || !m
+                        .content
+                        .as_deref()
+                        .is_some_and(is_synthetic_finalizer_retry_prompt))
         })
         .and_then(|m| m.content.as_deref())?;
     let Some(parts) = crate::provider::parse_acp_multimodal_parts(content) else {
@@ -212,7 +225,7 @@ fn contains_ascii_word(haystack: &str, word: &str) -> bool {
 }
 
 fn detect_web_research_intent(messages: &[Message]) -> bool {
-    let user = latest_user_content(messages)
+    let user = latest_real_user_content(messages)
         .unwrap_or_default()
         .to_ascii_lowercase();
     let objective = extract_session_objective(messages)
