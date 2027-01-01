@@ -254,9 +254,6 @@ fn branch_reads_satisfy(
     answer: &str,
     after_idx: Option<usize>,
 ) -> bool {
-    if records.is_empty() {
-        return false;
-    }
     let all_ordered_text = records.iter().all(|r| {
         matches!(
             r.evidence,
@@ -430,12 +427,10 @@ fn linked_read_sources<'a>(
         let joined = root.join(token);
         let dir = joined.parent().map(Path::to_path_buf);
         for record in reads.get(&joined).into_iter().flatten() {
-            match &record.evidence {
-                ReadEvidence::Text(_, result_idx, text)
-                | ReadEvidence::Structured(result_idx, text) => {
-                    sources.push((*result_idx, dir.clone(), text.as_str()));
-                }
-                _ => {}
+            if let ReadEvidence::Text(_, result_idx, text)
+            | ReadEvidence::Structured(result_idx, text) = &record.evidence
+            {
+                sources.push((*result_idx, dir.clone(), text.as_str()));
             }
         }
     }

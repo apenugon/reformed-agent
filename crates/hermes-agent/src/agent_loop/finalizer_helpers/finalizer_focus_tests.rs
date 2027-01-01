@@ -489,5 +489,13 @@ mod finalizer_focus_tests {
             m.extend(read("r2", "report-b.txt", "result=CEDAR"));
             assert!(!retry(&m, "CEDAR"));
         }
+        let punct =
+            "Use read_file on index.txt. Read the report it points to. Return only the code.";
+        let mut dot = lookup(punct, "index.txt", "See report-b.txt.");
+        dot.extend(read("r2", "report-b.txt", "result=CEDAR"));
+        assert!(!retry(&dot, "CEDAR"));
+        let mut bak = lookup(punct, "index.txt", "See report-b.txt.bak");
+        bak.extend(read("r2", "report-b.txt", "result=CEDAR"));
+        assert!(retry(&bak, "CEDAR"));
     }
 }
