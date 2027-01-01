@@ -166,6 +166,7 @@ fn requirement_fingerprint() -> String {
         "TERMINAL_SSH_USER",
         "DAYTONA_API_KEY",
         "CHRONOVM_API_KEY",
+        "CHRONOVM_SANDBOX_ID",
         "MODAL_TOKEN_ID",
         "MODAL_TOKEN_SECRET",
         "HOME",
@@ -294,12 +295,19 @@ fn check_daytona_requirements() -> TerminalRequirementReport {
 }
 
 fn check_chronovm_requirements() -> TerminalRequirementReport {
-    if env_nonempty("CHRONOVM_API_KEY").is_some() {
+    let has_key = env_nonempty("CHRONOVM_API_KEY").is_some();
+    let has_sandbox = env_nonempty("CHRONOVM_SANDBOX_ID").is_some();
+    if has_key && has_sandbox {
         TerminalRequirementReport::ok("chronovm")
-    } else {
+    } else if !has_key {
         TerminalRequirementReport::unavailable(
             "chronovm",
             "ChronoVM backend selected but CHRONOVM_API_KEY is not set.",
+        )
+    } else {
+        TerminalRequirementReport::unavailable(
+            "chronovm",
+            "ChronoVM backend selected but CHRONOVM_SANDBOX_ID is not set.",
         )
     }
 }

@@ -47,7 +47,8 @@ pub mod singularity;
     feature = "docker",
     feature = "ssh",
     feature = "singularity",
-    feature = "modal"
+    feature = "modal",
+    feature = "chronovm"
 ))]
 mod shell;
 
