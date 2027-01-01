@@ -17,6 +17,7 @@ struct ReadRecord {
 struct SearchRecord {
     result_idx: usize,
     path: Option<PathBuf>,
+    pattern: String,
     text: String,
 }
 
@@ -183,15 +184,16 @@ fn has_usable_read(records: &[ReadRecord]) -> bool {
 
 fn collect_search_entries(obj: &serde_json::Map<String, Value>) -> Option<String> {
     if let Some(matches) = obj.get("matches").and_then(Value::as_array) {
-        let mut lines = Vec::new();
-        for hit in matches {
-            if let Some(file) = hit.get("file").and_then(Value::as_str) {
-                lines.push(file);
-            }
-            if let Some(content) = hit.get("content").and_then(Value::as_str) {
-                lines.push(content);
-            }
-        }
+        let lines: Vec<String> = matches
+            .iter()
+            .filter_map(|hit| {
+                let parts: Vec<&str> = ["file", "content"]
+                    .into_iter()
+                    .filter_map(|k| hit.get(k).and_then(Value::as_str))
+                    .collect();
+                (!parts.is_empty()).then(|| parts.join(": "))
+            })
+            .collect();
         return Some(lines.join("\n"));
     }
     let files = obj.get("files").and_then(Value::as_array)?;
@@ -236,9 +238,13 @@ fn current_searches(messages: &[Message], root: &Path) -> Vec<SearchRecord> {
     }
     let mut searches = Vec::new();
     for (_, result_idx, args, body) in paired_turn_tool_calls(messages, "search_files") {
-        if args["pattern"].as_str().is_none_or(|s| s.trim().is_empty()) {
+        let Some(pattern) = args["pattern"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
-        }
+        };
         let Some(text) = search_result_text(body) else {
             continue;
         };
@@ -249,6 +255,7 @@ fn current_searches(messages: &[Message], root: &Path) -> Vec<SearchRecord> {
         searches.push(SearchRecord {
             result_idx,
             path,
+            pattern: pattern.to_string(),
             text,
         });
     }
@@ -325,157 +332,4 @@ fn conditional_read_supported(
         answer,
         Some(last_missing),
     ))
-}
-
-fn searches_precede_call(
-    searches: &[SearchRecord],
-    search_scopes: &[PathBuf],
-    call_idx: usize,
-) -> bool {
-    if search_scopes.is_empty() {
-        return searches.iter().any(|s| s.result_idx < call_idx);
-    }
-    search_scopes.iter().all(|scope| {
-        searches
-            .iter()
-            .any(|s| s.path.as_ref() == Some(scope) && s.result_idx < call_idx)
-    })
-}
-
-fn requests_linked_read(user: &str, read_targets: &[String], needs_search: bool) -> bool {
-    if needs_search && read_targets.is_empty() {
-        return true;
-    }
-    static INDIRECT: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(
-            r"(?i)\b(?:it\s+(?:points\s+to|names|lists|references)|points\s+to|named\s+in|listed\s+in|referenced\s+in)\b",
-        )
-        .expect("valid indirect read pattern")
-    });
-    INDIRECT.is_match(user)
-}
-
-fn mentions_delimited_path(text: &str, needle: &str) -> bool {
-    text.match_indices(needle).any(|(at, _)| {
-        let before = text[..at].trim_end_matches(['`', '\'', '"', '(', '[', '*']);
-        let after = text[at + needle.len()..].trim_start_matches(['`', '\'', '"', '*', ')']);
-        let before_ok = before
-            .chars()
-            .next_back()
-            .is_none_or(|c| c.is_whitespace() || matches!(c, '=' | ',' | ':' | ';'));
-        let after_ok =
-            after.chars().next().is_none_or(|c| {
-                c.is_whitespace() || matches!(c, ',' | ';' | '|' | '}' | ']' | ')')
-            }) || after
-                .trim_start_matches(['.', '?', '!', ':'])
-                .chars()
-                .next()
-                .is_none_or(char::is_whitespace);
-        before_ok && after_ok
-    })
-}
-
-fn normalize_source_text(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.contains('\\') {
-        std::borrow::Cow::Owned(text.replace("\\\\", "/").replace('\\', "/"))
-    } else {
-        std::borrow::Cow::Borrowed(text)
-    }
-}
-
-fn source_mentions_path(
-    norm_text: &str,
-    source_dir: Option<&Path>,
-    raw_path: &str,
-    root: &Path,
-) -> bool {
-    let norm_raw = raw_path.replace('\\', "/");
-    let stripped = norm_raw.strip_prefix("./").unwrap_or(&norm_raw);
-    let joined = root.join(raw_path);
-    let mut owned = vec![
-        format!("./{stripped}"),
-        joined.to_string_lossy().replace('\\', "/"),
-    ];
-    for base in [Some(root), source_dir].into_iter().flatten() {
-        if let Ok(rel) = joined.strip_prefix(base) {
-            let rel_s = rel.to_string_lossy().replace('\\', "/");
-            if !rel_s.is_empty() {
-                owned.push(format!("./{rel_s}"));
-                owned.push(rel_s);
-            }
-        }
-    }
-    std::iter::once(norm_raw.as_str())
-        .chain(std::iter::once(stripped))
-        .chain(owned.iter().map(String::as_str))
-        .filter(|c| !c.is_empty())
-        .any(|c| mentions_delimited_path(norm_text, c))
-}
-
-fn linked_read_sources<'a>(
-    reads: &'a HashMap<PathBuf, Vec<ReadRecord>>,
-    read_targets: &[String],
-    searches: &'a [SearchRecord],
-    search_scopes: &[PathBuf],
-    needs_search: bool,
-    root: &Path,
-) -> Vec<(usize, Option<PathBuf>, std::borrow::Cow<'a, str>)> {
-    let mut sources = Vec::new();
-    if needs_search {
-        for scope in search_scopes {
-            sources.extend(
-                searches
-                    .iter()
-                    .filter(|s| s.path.as_ref() == Some(scope))
-                    .map(|s| (s.result_idx, s.path.clone(), normalize_source_text(&s.text))),
-            );
-        }
-        if search_scopes.is_empty() {
-            sources.extend(
-                searches
-                    .iter()
-                    .map(|s| (s.result_idx, s.path.clone(), normalize_source_text(&s.text))),
-            );
-        }
-    }
-    for token in read_targets {
-        let joined = root.join(token);
-        let dir = joined.parent().map(Path::to_path_buf);
-        for record in reads.get(&joined).into_iter().flatten() {
-            if let ReadEvidence::Text(_, result_idx, text)
-            | ReadEvidence::Structured(result_idx, text) = &record.evidence
-            {
-                sources.push((*result_idx, dir.clone(), normalize_source_text(text)));
-            }
-        }
-    }
-    sources
-}
-
-fn linked_read_supported(
-    reads: &HashMap<PathBuf, Vec<ReadRecord>>,
-    read_targets: &[String],
-    searches: &[SearchRecord],
-    search_scopes: &[PathBuf],
-    needs_search: bool,
-    root: &Path,
-) -> bool {
-    let sources = linked_read_sources(
-        reads,
-        read_targets,
-        searches,
-        search_scopes,
-        needs_search,
-        root,
-    );
-    reads.values().flatten().any(|record| {
-        let ReadEvidence::Matching(call_idx) = record.evidence else {
-            return false;
-        };
-        (!needs_search || searches_precede_call(searches, search_scopes, call_idx))
-            && sources.iter().any(|(result_idx, dir, norm_text)| {
-                *result_idx < call_idx
-                    && source_mentions_path(norm_text, dir.as_deref(), &record.raw_path, root)
-            })
-    })
 }

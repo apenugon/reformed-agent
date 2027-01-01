@@ -8,6 +8,25 @@ fn is_ticket_code_anchor(token: &str) -> bool {
         && token.bytes().any(|b| b.is_ascii_digit())
 }
 
+fn is_filename_anchor(token: &str) -> bool {
+    if is_read_version(token) {
+        return false;
+    }
+    let Some((stem, ext)) = token.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && stem.contains('-')
+        && !stem.ends_with('.')
+        && stem.bytes().any(|b| b.is_ascii_alphabetic())
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && (2..=6).contains(&ext.len())
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        && ext.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
 fn is_explicit_task_anchor(token: &str, token_lc: &str) -> bool {
     const PLATFORMS: &[&str] = &[
         "gmail",
@@ -23,6 +42,7 @@ fn is_explicit_task_anchor(token: &str, token_lc: &str) -> bool {
         || token.starts_with("https://")
         || token.contains(".rs")
         || token.contains(".py")
+        || is_filename_anchor(token)
         || is_ticket_code_anchor(token)
         || PLATFORMS.iter().any(|needle| token_lc.contains(needle))
 }
@@ -56,23 +76,36 @@ fn explicit_task_anchors(messages: &[Message]) -> Vec<String> {
     anchors
 }
 
+fn line_contains_field(line: &str, needle: &str) -> bool {
+    line.split(|c: char| c.is_whitespace() || matches!(c, ',' | '|' | '='))
+        .map(|field| field.trim_matches(['"', '\'']))
+        .any(|f| f == needle)
+}
+
+fn read_contains_value_only(answer: &str, result: &str) -> bool {
+    result.lines().any(|line| line_contains_field(line, answer))
+}
+
 // For a value-only reply, repeating the tool name or the path would itself be
 // an error. Only count a whole field in a successful read. If the user supplied
 // a numeric record identifier, it must appear on the same line.
 fn read_contains_requested_value(user: &str, answer: &str, result: &str) -> bool {
-    let mut ids = user
-        .split_whitespace()
-        .map(|s| s.trim_matches(|c: char| c.is_ascii_punctuation()))
-        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
-    let id = ids.next();
-    if ids.next().is_some() {
+    let mut prev_quantifier = false;
+    let mut ids = Vec::new();
+    for raw in user.split_whitespace() {
+        let tok = raw.trim_matches(|c: char| c.is_ascii_punctuation());
+        let is_quant = matches!(tok.to_ascii_lowercase().as_str(), "only" | "just");
+        if !prev_quantifier && !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit()) {
+            ids.push(tok);
+        }
+        prev_quantifier = is_quant;
+    }
+    if ids.len() > 1 {
         return false;
     }
+    let id = ids.first().copied();
     result.lines().any(|line| {
-        let mut fields = line
-            .split(|c: char| c.is_whitespace() || matches!(c, ',' | '|' | '='))
-            .map(|field| field.trim_matches(['"', '\'']));
-        fields.clone().any(|f| f == answer) && id.is_none_or(|key| fields.any(|f| f == key))
+        line_contains_field(line, answer) && id.is_none_or(|key| line_contains_field(line, key))
     })
 }
 
@@ -132,6 +165,9 @@ fn requested_read_paths(
     let mut words = Vec::new();
     let mut previous = None;
     for token in TOKENS.find_iter(user) {
+        if token.as_str().starts_with('*') && !token.as_str().ends_with('*') {
+            continue;
+        }
         let raw = token.as_str().trim_matches(['(', '[', '*', '?', '!']);
         let Some(name) = normalize_evidence_path_token(raw) else {
             continue;
@@ -195,10 +231,12 @@ fn anchors_covered_by_reads(anchors: &[String], paths: &[String], has_search: bo
     })
 }
 
+include!("linked_read_evidence.rs");
+
 fn partition_search_scopes(
+    user: &str,
     paths: &[String],
     reads: &HashMap<PathBuf, Vec<ReadRecord>>,
-    searches: &[SearchRecord],
     root: &Path,
 ) -> (Vec<PathBuf>, Vec<String>) {
     let mut search_scopes = Vec::new();
@@ -208,7 +246,7 @@ fn partition_search_scopes(
         let has_read = reads
             .get(&joined)
             .is_some_and(|records| has_usable_read(records));
-        if !has_read && searches.iter().any(|s| s.path.as_ref() == Some(&joined)) {
+        if !has_read && is_requested_search_scope(user, token) {
             search_scopes.push(joined);
         } else {
             read_targets.push(token.clone());
@@ -278,6 +316,7 @@ struct ReadMatchCtx<'a> {
     answer: &'a str,
     cite_file: bool,
     needs_search: bool,
+    lookup_keys: &'a [String],
     root: &'a Path,
 }
 
@@ -301,14 +340,7 @@ fn finalize_read_target_match(
     }
     ctx.value.is_some()
         && requests_linked_read(ctx.user, read_targets, ctx.needs_search)
-        && linked_read_supported(
-            reads,
-            read_targets,
-            searches,
-            search_scopes,
-            ctx.needs_search,
-            ctx.root,
-        )
+        && linked_read_supported(ctx, reads, read_targets, searches, search_scopes)
 }
 
 // Match a read to its result in this turn. A reply can cite the requested
@@ -325,12 +357,21 @@ fn answer_matches_requested_read(messages: &[Message], answer: &str, anchors: &[
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_default();
     let reads = current_reads(messages, &user, value, &root);
-    let searches = current_searches(messages, &root);
     let paths = requested_read_paths(&user, &root, &reads);
+    let lookup_keys = requested_lookup_keys(&user, &paths);
+    let searches: Vec<SearchRecord> = current_searches(messages, &root)
+        .into_iter()
+        .filter(|s| {
+            lookup_keys.is_empty()
+                || lookup_keys
+                    .iter()
+                    .any(|k| mentions_lookup_key(&s.pattern, k))
+        })
+        .collect();
     if !anchors_covered_by_reads(anchors, &paths, !searches.is_empty()) {
         return false;
     }
-    let (search_scopes, read_targets) = partition_search_scopes(&paths, &reads, &searches, &root);
+    let (search_scopes, read_targets) = partition_search_scopes(&user, &paths, &reads, &root);
     if search_scopes.is_empty() {
         if let Some(ok) =
             match_conditional_read(&user, &read_targets, &reads, &root, cite_file, answer)
@@ -344,6 +385,7 @@ fn answer_matches_requested_read(messages: &[Message], answer: &str, anchors: &[
         answer,
         cite_file,
         needs_search: !search_scopes.is_empty() || anchors.iter().any(|a| a == "search_files"),
+        lookup_keys: &lookup_keys,
         root: &root,
     };
     finalize_read_target_match(&ctx, &read_targets, &reads, &searches, &search_scopes)

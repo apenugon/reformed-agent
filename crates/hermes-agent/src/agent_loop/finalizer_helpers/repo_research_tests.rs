@@ -274,4 +274,162 @@ mod requested_read_tests {
         messages[2].content = Some(json!({"error": "partial read", "result": data}).to_string());
         assert!(retry(&messages, "BLUE"));
     }
+
+    fn search(
+        id: &str,
+        pattern: &str,
+        path: Option<&str>,
+        body: serde_json::Value,
+    ) -> [Message; 2] {
+        let args = match path {
+            Some(p) => json!({"pattern": pattern, "path": p}),
+            None => json!({"pattern": pattern}),
+        };
+        let call = ToolCall {
+            id: id.into(),
+            function: FunctionCall {
+                name: "search_files".into(),
+                arguments: args.to_string(),
+            },
+            extra_content: None,
+        };
+        [
+            Message::assistant_with_tool_calls(None, vec![call]),
+            Message::tool_result_with_name(id, "search_files", body.to_string()),
+        ]
+    }
+
+    #[test]
+    fn hyphenated_filenames_stay_anchors_whilst_prose_tokens_do_not() {
+        for prompt in [
+            "Inspect package-lock.json and summarize its dependencies.",
+            "Check docker-compose.yml for exposed ports.",
+        ] {
+            assert!(retry(&[Message::user(prompt)], "OK"), "{prompt}");
+        }
+        assert!(!retry(
+            &[Message::user(
+                "Please reply OK for short-0000 and v1.2.3-rc1."
+            )],
+            "OK"
+        ));
+    }
+
+    #[test]
+    fn wrong_search_pattern_and_searched_required_file_still_retry() {
+        let prompt = "Use search_files with pattern CASE412 in /work/routes. Use read_file on the report it points to. Reply with just the uppercase code.";
+        let hit = json!({"result": "CASE412=/work/report-b.txt"});
+        let mut wrong_pat = vec![Message::user(prompt)];
+        wrong_pat.extend(search(
+            "s1",
+            "CASE413",
+            Some("/work/routes"),
+            json!({"result": "CASE413=/work/report-b.txt"}),
+        ));
+        wrong_pat.extend(read("r1", "/work/report-b.txt", "result=ACORN\n"));
+        assert!(retry(&wrong_pat, "ACORN"));
+
+        let mut regex_pat = vec![Message::user(prompt)];
+        regex_pat.extend(search(
+            "s1",
+            r"\bCASE412\b",
+            Some("/work/routes"),
+            hit.clone(),
+        ));
+        regex_pat.extend(read("r1", "/work/report-b.txt", "result=ACORN\n"));
+        assert!(!retry(&regex_pat, "ACORN"));
+
+        let extra_prompt = "Use search_files with pattern CASE412 in /work/routes. Use read_file on the report it points to. Read /work/other.txt too. Reply with just the uppercase code.";
+        let mut searched_extra = vec![Message::user(extra_prompt)];
+        searched_extra.extend(search("s1", "CASE412", Some("/work/routes"), hit));
+        searched_extra.extend(search(
+            "s2",
+            "CASE412",
+            Some("/work/other.txt"),
+            json!({"result": "/work/other.txt:1:CASE412"}),
+        ));
+        searched_extra.extend(read("r1", "/work/report-b.txt", "result=ACORN\n"));
+        assert!(retry(&searched_extra, "ACORN"));
+    }
+
+    #[test]
+    fn wrong_text_or_json_index_entry_still_retries() {
+        let prompt = "Use read_file on /work/index.txt to find the report for CASE412. Use read_file on the report it points to. Reply with just the uppercase code.";
+        let text_idx = "CASE412=/work/a.txt\nCASE413=/work/b.txt\n";
+        let mut wrong = lookup(prompt, "/work/index.txt", text_idx);
+        wrong.extend(read("r2", "/work/b.txt", "result=MAPLE\n"));
+        assert!(retry(&wrong, "MAPLE"));
+        let mut right = lookup(prompt, "/work/index.txt", text_idx);
+        right.extend(read("r2", "/work/a.txt", "result=CEDAR\n"));
+        assert!(!retry(&right, "CEDAR"));
+
+        let keyed_json = r#"{"CASE412":"/work/a.txt","CASE413":"/work/b.txt"}"#;
+        let mut wrong_k = lookup(prompt, "/work/index.txt", keyed_json);
+        wrong_k.extend(read("r2", "/work/b.txt", "result=MAPLE\n"));
+        assert!(retry(&wrong_k, "MAPLE"));
+        let mut right_k = lookup(prompt, "/work/index.txt", keyed_json);
+        right_k.extend(read("r2", "/work/a.txt", "result=CEDAR\n"));
+        assert!(!retry(&right_k, "CEDAR"));
+
+        let num_prompt = "Use read_file on /work/index.json for record 412. Read the report it points to. Reply with just the uppercase code.";
+        let arr_json = r#"{"entries":[{"id":412,"active":true,"report":"/work/a.txt"},{"id":413,"active":false,"report":"/work/b.txt"}]}"#;
+        let mut wrong_n = lookup(num_prompt, "/work/index.json", arr_json);
+        wrong_n.extend(read("r2", "/work/b.txt", "result=MAPLE\n"));
+        assert!(retry(&wrong_n, "MAPLE"));
+        let mut right_n = lookup(num_prompt, "/work/index.json", arr_json);
+        right_n.extend(read("r2", "/work/a.txt", "result=CEDAR\n"));
+        assert!(!retry(&right_n, "CEDAR"));
+
+        let str_arr = r#"{"title":"Index for \"CASE412\" and CASE413","entries":[{"id":"CASE412","report":"/work/a.txt"},{"id":"CASE413","report":"/work/b.txt"}]}"#;
+        let mut wrong_s = lookup(prompt, "/work/index.txt", str_arr);
+        wrong_s.extend(read("r2", "/work/b.txt", "result=MAPLE\n"));
+        assert!(retry(&wrong_s, "MAPLE"));
+        let mut right_s = lookup(prompt, "/work/index.txt", str_arr);
+        right_s.extend(read("r2", "/work/a.txt", "result=CEDAR\n"));
+        assert!(!retry(&right_s, "CEDAR"));
+
+        let def_json = r#"{"default":"CASE412","CASE412":{"paths":["/work/a.txt",1]},"CASE413":"/work/b.txt"}"#;
+        let mut wrong_d = lookup(prompt, "/work/index.txt", def_json);
+        wrong_d.extend(read("r2", "/work/b.txt", "result=MAPLE\n"));
+        assert!(retry(&wrong_d, "MAPLE"));
+        let mut right_d = lookup(prompt, "/work/index.txt", def_json);
+        right_d.extend(read("r2", "/work/a.txt", "result=CEDAR\n"));
+        assert!(!retry(&right_d, "CEDAR"));
+    }
+
+    #[test]
+    fn glob_clause_pattern_connector_matched_file_and_duplicate_read_token() {
+        let glob_prompt = "Use search_files for *.txt with pattern is CASE412 in /work/routes. Use read_file on the report it points to. Return only 1 uppercase code.";
+        let mut matched = vec![Message::user(glob_prompt)];
+        matched.extend(search(
+            "s1",
+            "CASE412",
+            Some("/work/routes"),
+            json!({"matches": [{"file": "/work/routes/b.txt", "content": "CASE412 result=ACORN"}]}),
+        ));
+        matched.extend(read("r1", "/work/routes/b.txt", "CASE412 result=ACORN\n"));
+        assert!(!retry(&matched, "ACORN"));
+
+        let dup_prompt = "Use search_files for /work/other.txt in /work/routes. Then read /work/other.txt. Return only the code.";
+        let mut dup = vec![Message::user(dup_prompt)];
+        dup.extend(search(
+            "s1",
+            "/work/other.txt",
+            Some("/work/routes"),
+            json!({"files": ["/work/routes/hit.txt"]}),
+        ));
+        dup.extend(read("r1", "/work/routes/hit.txt", "result=ACORN\n"));
+        assert!(retry(&dup, "ACORN"));
+
+        let nested_prompt = "Use search_files with pattern CASE412 in /work/routes. Use read_file on /work/routes/report-b.txt. Reply with just the uppercase code.";
+        let mut nested = vec![Message::user(nested_prompt)];
+        nested.extend(search(
+            "s1",
+            "CASE412",
+            Some("/work/routes"),
+            json!({"matches": [{"file": "/work/routes/report-b.txt", "content": "CASE412"}]}),
+        ));
+        nested.extend(read("r1", "/work/routes/report-b.txt", "result=ACORN\n"));
+        assert!(!retry(&nested, "ACORN"));
+    }
 }
