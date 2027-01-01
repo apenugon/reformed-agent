@@ -163,52 +163,7 @@ impl AcpHandler for HermesAcpHandler {
                 }
             }
 
-            AcpMethod::ListSessions => {
-                let cwd_filter = params_obj(&request.params)
-                    .and_then(|p| param_str(p, "cwd"))
-                    .filter(|cwd| !cwd.trim().is_empty());
-                let cursor = params_obj(&request.params)
-                    .and_then(|p| param_str(p, "cursor"))
-                    .filter(|cursor| !cursor.trim().is_empty());
-                let profile_filter = params_obj(&request.params)
-                    .and_then(|p| param_str(p, "profile"))
-                    .map(str::trim)
-                    .filter(|profile| !profile.is_empty());
-                let mut sessions = self.session_manager.list_session_states();
-                if let Some(cwd) = cwd_filter {
-                    sessions.retain(|s| s.cwd == cwd);
-                }
-                if let Some(profile) = profile_filter {
-                    sessions.retain(|s| s.profile.as_deref() == Some(profile));
-                }
-                sessions.sort_by(|a, b| {
-                    b.updated_at
-                        .cmp(&a.updated_at)
-                        .then_with(|| a.session_id.cmp(&b.session_id))
-                });
-                if let Some(cursor) = cursor {
-                    if let Some(index) = sessions.iter().position(|s| s.session_id == cursor) {
-                        sessions = sessions.into_iter().skip(index + 1).collect();
-                    } else {
-                        sessions.clear();
-                    }
-                }
-                const LIST_SESSIONS_PAGE_SIZE: usize = 50;
-                let next_cursor = (sessions.len() > LIST_SESSIONS_PAGE_SIZE)
-                    .then(|| sessions[LIST_SESSIONS_PAGE_SIZE - 1].session_id.clone());
-                let page = sessions
-                    .into_iter()
-                    .take(LIST_SESSIONS_PAGE_SIZE)
-                    .map(|s| session_info_value(&s))
-                    .collect::<Vec<_>>();
-                AcpResponse::success(
-                    request.id,
-                    json!({
-                        "sessions": page,
-                        "nextCursor": next_cursor,
-                    }),
-                )
-            }
+            AcpMethod::ListSessions => self.handle_list_sessions(request),
 
             AcpMethod::Cancel => {
                 let session_id = params_obj(&request.params)
@@ -240,7 +195,7 @@ impl AcpHandler for HermesAcpHandler {
                 };
                 let session_id = param_str_any(p, &["sessionId", "session_id"]).unwrap_or("");
 
-                if self.session_manager.get_session(session_id).is_none() {
+                if !self.session_manager.has_session(session_id) {
                     return AcpResponse::success(
                         request.id,
                         prompt_response_value(StopReason::Refusal, None),
@@ -278,7 +233,7 @@ impl AcpHandler for HermesAcpHandler {
 
                             let state = self
                                 .session_manager
-                                .get_session(session_id)
+                                .get_session_snapshot(session_id)
                                 .filter(|s| s.phase == SessionPhase::Active);
                             if let Some(state) = state {
                                 // A steer the running turn does not take runs as a

@@ -7,7 +7,7 @@
 
 use hermes_core::sync::MutexExt;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,20 @@ pub enum SessionPhase {
     Cancelled,
     /// Session encountered an unrecoverable error.
     Failed,
+}
+
+impl SessionPhase {
+    /// Wire-format `snake_case` name matching serde serialization.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Active => "active",
+            Self::Idle => "idle",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 tokio::task_local! {
@@ -242,7 +256,7 @@ type PersistCallback = dyn Fn(&SessionState) + Send + Sync;
 
 #[derive(Default)]
 pub struct SessionManager {
-    sessions: Mutex<HashMap<String, SessionState>>,
+    sessions: Mutex<HashMap<String, Arc<SessionState>>>,
     on_persist: Option<Box<PersistCallback>>,
     /// Woken whenever a turn ends, for prompts waiting out a cancelled one.
     turn_ended: tokio::sync::Notify,
@@ -273,17 +287,39 @@ impl SessionManager {
         let session_id = uuid::Uuid::new_v4().to_string();
         let mut state = SessionState::new(session_id.clone(), cwd.to_string());
         apply_session_meta(&mut state, update);
+        let snapshot = Arc::new(state);
         {
             let mut sessions = self.sessions.lock_or_recover();
-            sessions.insert(session_id.clone(), state.clone());
+            sessions.insert(session_id.clone(), Arc::clone(&snapshot));
         }
-        self.persist(&state);
+        self.persist(&snapshot);
         tracing::info!("Created ACP session {} (cwd={})", session_id, cwd);
-        state
+        (*snapshot).clone()
     }
 
     /// Get a session by ID, or `None` if not found.
     pub fn get_session(&self, session_id: &str) -> Option<SessionState> {
+        let sessions = self.sessions.lock_or_recover();
+        sessions.get(session_id).map(|state| (**state).clone())
+    }
+
+    /// Return whether a session exists without cloning its state.
+    pub fn has_session(&self, session_id: &str) -> bool {
+        self.sessions.lock_or_recover().contains_key(session_id)
+    }
+
+    /// Inspect a session under the manager lock without cloning its history.
+    pub fn with_session<R>(
+        &self,
+        session_id: &str,
+        f: impl FnOnce(&SessionState) -> R,
+    ) -> Option<R> {
+        let sessions = self.sessions.lock_or_recover();
+        sessions.get(session_id).map(|state| f(state))
+    }
+
+    /// Share an immutable snapshot of a session without cloning its history.
+    pub(crate) fn get_session_snapshot(&self, session_id: &str) -> Option<Arc<SessionState>> {
         let sessions = self.sessions.lock_or_recover();
         sessions.get(session_id).cloned()
     }
@@ -316,32 +352,30 @@ impl SessionManager {
         session_id: &str,
         update: SessionMetaUpdate,
     ) -> Option<SessionState> {
-        let mut sessions = self.sessions.lock_or_recover();
-        if let Some(state) = sessions.get_mut(session_id) {
+        let snapshot = {
+            let mut sessions = self.sessions.lock_or_recover();
+            let entry = sessions.get_mut(session_id)?;
+            let state = Arc::make_mut(entry);
             apply_session_meta(state, update);
             state.touch();
-            let cloned = state.clone();
-            drop(sessions);
-            self.persist(&cloned);
-            Some(cloned)
-        } else {
-            None
-        }
+            Arc::clone(entry)
+        };
+        self.persist(&snapshot);
+        Some((*snapshot).clone())
     }
 
     /// Update a session's mode identifier.
     pub fn update_mode(&self, session_id: &str, mode: &str) -> Option<SessionState> {
-        let mut sessions = self.sessions.lock_or_recover();
-        if let Some(state) = sessions.get_mut(session_id) {
+        let snapshot = {
+            let mut sessions = self.sessions.lock_or_recover();
+            let entry = sessions.get_mut(session_id)?;
+            let state = Arc::make_mut(entry);
             state.mode = Some(mode.to_string());
             state.touch();
-            let cloned = state.clone();
-            drop(sessions);
-            self.persist(&cloned);
-            Some(cloned)
-        } else {
-            None
-        }
+            Arc::clone(entry)
+        };
+        self.persist(&snapshot);
+        Some((*snapshot).clone())
     }
 
     /// Set or replace a session config option.
@@ -351,25 +385,25 @@ impl SessionManager {
         key: &str,
         value: &str,
     ) -> Option<SessionState> {
-        let mut sessions = self.sessions.lock_or_recover();
-        if let Some(state) = sessions.get_mut(session_id) {
+        let snapshot = {
+            let mut sessions = self.sessions.lock_or_recover();
+            let entry = sessions.get_mut(session_id)?;
+            let state = Arc::make_mut(entry);
             state
                 .config_options
                 .insert(key.to_string(), value.to_string());
             state.touch();
-            let cloned = state.clone();
-            drop(sessions);
-            self.persist(&cloned);
-            Some(cloned)
-        } else {
-            None
-        }
+            Arc::clone(entry)
+        };
+        self.persist(&snapshot);
+        Some((*snapshot).clone())
     }
 
     /// Update a session's phase.
     pub fn set_phase(&self, session_id: &str, phase: SessionPhase) {
         let mut sessions = self.sessions.lock_or_recover();
-        if let Some(state) = sessions.get_mut(session_id) {
+        if let Some(entry) = sessions.get_mut(session_id) {
+            let state = Arc::make_mut(entry);
             state.phase = phase;
             state.touch();
         }
@@ -379,7 +413,8 @@ impl SessionManager {
     /// a session that does not exist).
     pub fn prompt_received(&self, session_id: &str) -> Option<u64> {
         let mut sessions = self.sessions.lock_or_recover();
-        let state = sessions.get_mut(session_id)?;
+        let entry = sessions.get_mut(session_id)?;
+        let state = Arc::make_mut(entry);
         state.prompts_received += 1;
         Some(state.prompts_received)
     }
@@ -441,7 +476,7 @@ impl SessionManager {
         wait: bool,
     ) -> TurnAttempt {
         let mut sessions = self.sessions.lock_or_recover();
-        let Some(state) = sessions.get_mut(session_id) else {
+        let Some(state) = sessions.get_mut(session_id).map(Arc::make_mut) else {
             return TurnAttempt::Ready(TurnStart::Missing);
         };
         let seq = seq.unwrap_or_else(|| {
@@ -490,7 +525,7 @@ impl SessionManager {
     /// the same lock, so a cancel cannot fall between the two.
     pub fn finish_turn(&self, session_id: &str, seq: u64, phase: SessionPhase) -> bool {
         let cancelled = match self.sessions.lock_or_recover().get_mut(session_id) {
-            Some(state) => state.finish_turn(seq, phase),
+            Some(entry) => Arc::make_mut(entry).finish_turn(seq, phase),
             None => self.closed_turns.take(session_id, seq),
         };
         self.turn_ended.notify_waiters();
@@ -519,10 +554,11 @@ impl SessionManager {
         phase: SessionPhase,
     ) -> QueuedOrFinished {
         let mut sessions = self.sessions.lock_or_recover();
-        let Some(state) = sessions.get_mut(session_id) else {
+        let Some(entry) = sessions.get_mut(session_id) else {
             let cancelled = self.closed_turns.take(session_id, seq);
             return QueuedOrFinished::Finished { cancelled };
         };
+        let state = Arc::make_mut(entry);
         // A cancelled turn leaves the prompts sent after the cancel for the
         // turn that starts after it.
         if seq > state.cancel_through && !state.queued_prompts.is_empty() {
@@ -538,15 +574,19 @@ impl SessionManager {
     /// queued ones included.
     /// Returns the session as it was before.
     pub fn request_cancel(&self, session_id: &str) -> Option<SessionState> {
-        let mut sessions = self.sessions.lock_or_recover();
-        let state = sessions.get_mut(session_id)?;
-        let before = state.clone();
-        state.phase = SessionPhase::Cancelled;
-        state.cancel_through = state.prompts_received;
-        state.queued_prompts.clear();
-        state.after_cancel = None;
-        state.touch();
-        Some(before)
+        let before = {
+            let mut sessions = self.sessions.lock_or_recover();
+            let entry = sessions.get_mut(session_id)?;
+            let before = Arc::clone(entry);
+            let state = Arc::make_mut(entry);
+            state.phase = SessionPhase::Cancelled;
+            state.cancel_through = state.prompts_received;
+            state.queued_prompts.clear();
+            state.after_cancel = None;
+            state.touch();
+            before
+        };
+        Some(Arc::unwrap_or_clone(before))
     }
 
     /// Whether a cancel, or a close, covers the running turn.
@@ -563,18 +603,46 @@ impl SessionManager {
     /// Update session history.
     pub fn set_history(&self, session_id: &str, history: Vec<Value>) {
         let mut sessions = self.sessions.lock_or_recover();
-        if let Some(state) = sessions.get_mut(session_id) {
+        if let Some(entry) = sessions.get_mut(session_id) {
+            let state = Arc::make_mut(entry);
             state.history = history;
             state.touch();
         }
     }
 
+    /// Append one message to a session's history in place.
+    pub fn append_history(&self, session_id: &str, message: Value) -> bool {
+        let mut sessions = self.sessions.lock_or_recover();
+        if let Some(entry) = sessions.get_mut(session_id) {
+            let state = Arc::make_mut(entry);
+            state.history.push(message);
+            state.touch();
+            return true;
+        }
+        false
+    }
+
+    /// Append one message in place and return a shared immutable snapshot.
+    pub(crate) fn append_history_and_snapshot(
+        &self,
+        session_id: &str,
+        message: Value,
+    ) -> Option<Arc<SessionState>> {
+        let mut sessions = self.sessions.lock_or_recover();
+        let entry = sessions.get_mut(session_id)?;
+        let state = Arc::make_mut(entry);
+        state.history.push(message);
+        state.touch();
+        Some(Arc::clone(entry))
+    }
+
     /// Queue a prompt to execute after the current turn.
     pub fn push_queued_prompt(&self, session_id: &str, prompt: &str) -> bool {
         let mut sessions = self.sessions.lock_or_recover();
-        if let Some(state) = sessions.get_mut(session_id) {
+        if let Some(entry) = sessions.get_mut(session_id) {
             let prompt = prompt.trim();
             if !prompt.is_empty() {
+                let state = Arc::make_mut(entry);
                 state.queued_prompts.push(prompt.to_string());
                 state.touch();
             }
@@ -586,9 +654,10 @@ impl SessionManager {
     /// Queue a prompt to execute before any already queued.
     pub fn push_queued_prompt_front(&self, session_id: &str, prompt: &str) -> bool {
         let mut sessions = self.sessions.lock_or_recover();
-        if let Some(state) = sessions.get_mut(session_id) {
+        if let Some(entry) = sessions.get_mut(session_id) {
             let prompt = prompt.trim();
             if !prompt.is_empty() {
+                let state = Arc::make_mut(entry);
                 state.queued_prompts.insert(0, prompt.to_string());
                 state.touch();
             }
@@ -600,7 +669,8 @@ impl SessionManager {
     /// Drain queued prompts in FIFO order.
     pub fn take_queued_prompts(&self, session_id: &str) -> Vec<String> {
         let mut sessions = self.sessions.lock_or_recover();
-        if let Some(state) = sessions.get_mut(session_id) {
+        if let Some(entry) = sessions.get_mut(session_id) {
+            let state = Arc::make_mut(entry);
             state.touch();
             return std::mem::take(&mut state.queued_prompts);
         }
@@ -610,7 +680,8 @@ impl SessionManager {
     /// Store an interrupted prompt for subsequent `/steer` replay.
     pub fn set_interrupted_prompt_text(&self, session_id: &str, prompt: Option<String>) -> bool {
         let mut sessions = self.sessions.lock_or_recover();
-        if let Some(state) = sessions.get_mut(session_id) {
+        if let Some(entry) = sessions.get_mut(session_id) {
+            let state = Arc::make_mut(entry);
             state.interrupted_prompt_text = prompt
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
@@ -623,7 +694,8 @@ impl SessionManager {
     /// Take and clear the interrupted prompt text.
     pub fn take_interrupted_prompt_text(&self, session_id: &str) -> Option<String> {
         let mut sessions = self.sessions.lock_or_recover();
-        if let Some(state) = sessions.get_mut(session_id) {
+        if let Some(entry) = sessions.get_mut(session_id) {
+            let state = Arc::make_mut(entry);
             state.touch();
             return state.interrupted_prompt_text.take();
         }
@@ -642,27 +714,29 @@ impl SessionManager {
         cwd: &str,
         update: SessionMetaUpdate,
     ) -> Option<SessionState> {
-        let original = self.get_session(session_id)?;
         let new_id = uuid::Uuid::new_v4().to_string();
-        let mut new_state = SessionState::new(new_id.clone(), cwd.to_string());
-        new_state.model = original.model.clone();
-        new_state.provider = original.provider.clone();
-        new_state.api_mode = original.api_mode.clone();
-        new_state.base_url = original.base_url.clone();
-        new_state.profile = original.profile.clone();
-        new_state.home = original.home.clone();
-        new_state.title = original.title.clone();
-        new_state.mode = original.mode.clone();
-        new_state.config_options = original.config_options.clone();
-        new_state.history = original.history.clone();
-        apply_session_meta(&mut new_state, update);
-        {
+        let snapshot = {
             let mut sessions = self.sessions.lock_or_recover();
-            sessions.insert(new_id.clone(), new_state.clone());
-        }
-        self.persist(&new_state);
+            let original = sessions.get(session_id)?;
+            let mut new_state = SessionState::new(new_id.clone(), cwd.to_string());
+            new_state.model = original.model.clone();
+            new_state.provider = original.provider.clone();
+            new_state.api_mode = original.api_mode.clone();
+            new_state.base_url = original.base_url.clone();
+            new_state.profile = original.profile.clone();
+            new_state.home = original.home.clone();
+            new_state.title = original.title.clone();
+            new_state.mode = original.mode.clone();
+            new_state.config_options = original.config_options.clone();
+            new_state.history = original.history.clone();
+            apply_session_meta(&mut new_state, update);
+            let snapshot = Arc::new(new_state);
+            sessions.insert(new_id.clone(), Arc::clone(&snapshot));
+            snapshot
+        };
+        self.persist(&snapshot);
         tracing::info!("Forked ACP session {} -> {}", session_id, new_id);
-        Some(new_state)
+        Some((*snapshot).clone())
     }
 
     /// Remove a session.
@@ -674,18 +748,66 @@ impl SessionManager {
     /// List all sessions.
     pub fn list_sessions(&self) -> Vec<SessionInfo> {
         let sessions = self.sessions.lock_or_recover();
-        sessions.values().map(SessionInfo::from).collect()
+        sessions
+            .values()
+            .map(|state| SessionInfo::from(state.as_ref()))
+            .collect()
     }
 
     /// List all session states.
     pub fn list_session_states(&self) -> Vec<SessionState> {
         let sessions = self.sessions.lock_or_recover();
-        sessions.values().cloned().collect()
+        sessions.values().map(|state| (**state).clone()).collect()
+    }
+
+    /// Project a filtered, sorted, cursor-paginated page of session summaries
+    /// without cloning full session histories.
+    pub fn list_session_summaries<T>(
+        &self,
+        cwd_filter: Option<&str>,
+        profile_filter: Option<&str>,
+        cursor: Option<&str>,
+        page_size: usize,
+        mut project: impl FnMut(&SessionState) -> T,
+    ) -> (Vec<T>, Option<String>) {
+        let sessions = self.sessions.lock_or_recover();
+        let mut matched: Vec<&SessionState> = sessions
+            .values()
+            .map(Arc::as_ref)
+            .filter(|s| cwd_filter.is_none_or(|cwd| s.cwd == cwd))
+            .filter(|s| profile_filter.is_none_or(|p| s.profile.as_deref() == Some(p)))
+            .collect();
+        matched.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        let page_slice = match cursor {
+            Some(cursor) => match matched.iter().position(|s| s.session_id == cursor) {
+                Some(index) => &matched[index + 1..],
+                None => &[],
+            },
+            None => matched.as_slice(),
+        };
+        let next_cursor = page_size
+            .checked_sub(1)
+            .filter(|_| page_slice.len() > page_size)
+            .and_then(|last| page_slice.get(last))
+            .map(|session| session.session_id.clone());
+        let items = page_slice
+            .iter()
+            .take(page_size)
+            .map(|s| project(s))
+            .collect();
+        (items, next_cursor)
     }
 
     /// Persist a session state via the registered callback.
     pub fn save_session(&self, session_id: &str) {
-        if let Some(state) = self.get_session(session_id) {
+        if self.on_persist.is_none() {
+            return;
+        }
+        if let Some(state) = self.get_session_snapshot(session_id) {
             self.persist(&state);
         }
     }
@@ -693,7 +815,8 @@ impl SessionManager {
     /// Accumulate token usage for a session.
     pub fn add_usage(&self, session_id: &str, prompt_tokens: u64, completion_tokens: u64) {
         let mut sessions = self.sessions.lock_or_recover();
-        if let Some(state) = sessions.get_mut(session_id) {
+        if let Some(entry) = sessions.get_mut(session_id) {
+            let state = Arc::make_mut(entry);
             state.total_prompt_tokens += prompt_tokens;
             state.total_completion_tokens += completion_tokens;
             state.touch();
@@ -1219,4 +1342,6 @@ mod tests {
             Some("resume this"),
         );
     }
+
+    include!("session_summary_tests.rs");
 }

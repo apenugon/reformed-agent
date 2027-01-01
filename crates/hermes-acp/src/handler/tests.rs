@@ -244,3 +244,5 @@ include!("tests/tools_and_execution.rs");
 include!("tests/drain_race.rs");
 
 include!("tests/helpers_w2_tests.rs");
+
+include!("tests/perf_parity_tests.rs");

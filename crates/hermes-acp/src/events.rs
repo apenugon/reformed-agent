@@ -634,9 +634,164 @@ impl ToolCallIdTracker {
 // EventSink
 // ---------------------------------------------------------------------------
 
+struct EventNode {
+    event: AcpEvent,
+    global_prev: Option<usize>,
+    global_next: Option<usize>,
+    session_next: Option<usize>,
+}
+
+struct SessionQueue {
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+#[derive(Default)]
+struct EventSinkInner {
+    slots: Vec<Option<EventNode>>,
+    free_slots: Vec<usize>,
+    global_head: Option<usize>,
+    global_tail: Option<usize>,
+    by_session: HashMap<String, SessionQueue>,
+    len: usize,
+}
+
+impl EventSinkInner {
+    fn set_global_next(&mut self, idx: usize, next: Option<usize>) -> Option<()> {
+        self.slots.get_mut(idx)?.as_mut()?.global_next = next;
+        Some(())
+    }
+
+    fn set_global_prev(&mut self, idx: usize, prev: Option<usize>) -> Option<()> {
+        self.slots.get_mut(idx)?.as_mut()?.global_prev = prev;
+        Some(())
+    }
+
+    fn set_session_next(&mut self, idx: usize, next: Option<usize>) -> Option<()> {
+        self.slots.get_mut(idx)?.as_mut()?.session_next = next;
+        Some(())
+    }
+
+    fn store_node(&mut self, idx: usize, node: EventNode) {
+        if let Some(slot) = self.slots.get_mut(idx) {
+            *slot = Some(node);
+        } else {
+            self.slots.push(Some(node));
+        }
+    }
+
+    fn push(&mut self, event: AcpEvent, max_events: usize) {
+        if max_events == 0 {
+            return;
+        }
+        if self.len >= max_events {
+            let _ = self.evict_oldest();
+        }
+        let idx = self.free_slots.pop().unwrap_or(self.slots.len());
+        self.link_session(&event.session_id, idx);
+        let prev = self.global_tail;
+        if let Some(prev_idx) = prev {
+            let _ = self.set_global_next(prev_idx, Some(idx));
+        } else {
+            self.global_head = Some(idx);
+        }
+        self.global_tail = Some(idx);
+        let node = EventNode {
+            event,
+            global_prev: prev,
+            global_next: None,
+            session_next: None,
+        };
+        self.store_node(idx, node);
+        self.len += 1;
+    }
+
+    fn link_session(&mut self, session_id: &str, idx: usize) {
+        if let Some(queue) = self.by_session.get_mut(session_id) {
+            let prev_tail = queue.tail;
+            queue.tail = idx;
+            queue.len += 1;
+            let _ = self.set_session_next(prev_tail, Some(idx));
+        } else {
+            self.by_session.insert(
+                session_id.to_string(),
+                SessionQueue {
+                    head: idx,
+                    tail: idx,
+                    len: 1,
+                },
+            );
+        }
+    }
+
+    fn unlink_node(&mut self, idx: usize) -> Option<EventNode> {
+        let node = self.slots.get_mut(idx)?.take()?;
+        match node.global_prev {
+            Some(prev) => {
+                let _ = self.set_global_next(prev, node.global_next);
+            }
+            None => self.global_head = node.global_next,
+        }
+        match node.global_next {
+            Some(next) => {
+                let _ = self.set_global_prev(next, node.global_prev);
+            }
+            None => self.global_tail = node.global_prev,
+        }
+        self.free_slots.push(idx);
+        self.len -= 1;
+        Some(node)
+    }
+
+    fn evict_oldest(&mut self) -> Option<()> {
+        let node = self.unlink_node(self.global_head?)?;
+        if let Some(next) = node.session_next {
+            let queue = self.by_session.get_mut(&node.event.session_id)?;
+            queue.head = next;
+            queue.len -= 1;
+        } else {
+            self.by_session.remove(&node.event.session_id);
+        }
+        Some(())
+    }
+
+    fn drain_all(&mut self) -> Vec<AcpEvent> {
+        if self.len == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(self.len);
+        let mut cur = self.global_head;
+        while let Some(node) = cur.and_then(|idx| self.slots.get_mut(idx)?.take()) {
+            cur = node.global_next;
+            out.push(node.event);
+        }
+        self.slots.clear();
+        self.free_slots.clear();
+        self.by_session.clear();
+        self.global_head = None;
+        self.global_tail = None;
+        self.len = 0;
+        out
+    }
+
+    fn drain_for_session(&mut self, session_id: &str) -> Vec<AcpEvent> {
+        let Some(queue) = self.by_session.remove(session_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(queue.len);
+        let mut cur = Some(queue.head);
+        while let Some(node) = cur.and_then(|idx| self.unlink_node(idx)) {
+            cur = node.session_next;
+            out.push(node.event);
+        }
+        out
+    }
+}
+
 /// Thread-safe event sink that collects ACP events for polling.
 pub struct EventSink {
-    events: Mutex<VecDeque<AcpEvent>>,
+    events: Mutex<EventSinkInner>,
     max_events: usize,
     pushed: tokio::sync::Notify,
 }
@@ -644,7 +799,7 @@ pub struct EventSink {
 impl EventSink {
     pub fn new(max_events: usize) -> Self {
         Self {
-            events: Mutex::new(VecDeque::new()),
+            events: Mutex::new(EventSinkInner::default()),
             max_events,
             pushed: tokio::sync::Notify::new(),
         }
@@ -653,10 +808,7 @@ impl EventSink {
     pub fn push(&self, event: AcpEvent) {
         {
             let mut events = self.events.lock_or_recover();
-            events.push_back(event);
-            while events.len() > self.max_events {
-                events.pop_front();
-            }
+            events.push(event, self.max_events);
         }
         self.pushed.notify_waiters();
     }
@@ -668,24 +820,19 @@ impl EventSink {
     }
 
     pub fn drain_all(&self) -> Vec<AcpEvent> {
-        let mut events = self.events.lock_or_recover();
-        events.drain(..).collect()
+        self.events.lock_or_recover().drain_all()
     }
 
     pub fn drain_for_session(&self, session_id: &str) -> Vec<AcpEvent> {
-        let mut events = self.events.lock_or_recover();
-        let (result, remaining): (Vec<_>, Vec<_>) =
-            events.drain(..).partition(|e| e.session_id == session_id);
-        *events = VecDeque::from(remaining);
-        result
+        self.events.lock_or_recover().drain_for_session(session_id)
     }
 
     pub fn len(&self) -> usize {
-        self.events.lock_or_recover().len()
+        self.events.lock_or_recover().len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.events.lock_or_recover().is_empty()
+        self.events.lock_or_recover().len == 0
     }
 }
 
@@ -856,4 +1003,5 @@ mod tests {
     }
 
     include!("events_tracker_tests.rs");
+    include!("events_sink_tests.rs");
 }

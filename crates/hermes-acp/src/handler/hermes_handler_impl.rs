@@ -167,24 +167,59 @@ impl HermesAcpHandler {
     }
 
     fn emit_usage_update(&self, session_id: &str) {
-        let Some(state) = self.session_manager.get_session(session_id) else {
+        let Some((size, used)) = self
+            .session_manager
+            .with_session(session_id, Self::context_usage_for_state)
+        else {
             return;
         };
-        let (size, used) = Self::context_usage_for_state(&state);
         self.event_sink
             .push(AcpEvent::usage_update(session_id, size, used));
     }
 
     fn emit_session_info_update(&self, session_id: &str) {
-        let Some(state) = self.session_manager.get_session(session_id) else {
+        let Some((title, info)) = self.session_manager.with_session(session_id, |state| {
+            let title = session_display_title(state);
+            let info = session_info_value_with_title(state, title.clone());
+            (title, info)
+        }) else {
             return;
         };
         self.event_sink.push(AcpEvent::session_info_update(
             session_id,
-            session_display_title(&state),
+            title,
             session_info_refresh_timestamp(),
-            Some(session_info_value(&state)),
+            Some(info),
         ));
+    }
+
+    fn handle_list_sessions(&self, request: AcpRequest) -> AcpResponse {
+        let params = params_obj(&request.params);
+        let cwd_filter = params
+            .and_then(|p| param_str(p, "cwd"))
+            .filter(|cwd| !cwd.trim().is_empty());
+        let cursor = params
+            .and_then(|p| param_str(p, "cursor"))
+            .filter(|cursor| !cursor.trim().is_empty());
+        let profile_filter = params
+            .and_then(|p| param_str(p, "profile"))
+            .map(str::trim)
+            .filter(|profile| !profile.is_empty());
+        const LIST_SESSIONS_PAGE_SIZE: usize = 50;
+        let (page, next_cursor) = self.session_manager.list_session_summaries(
+            cwd_filter,
+            profile_filter,
+            cursor,
+            LIST_SESSIONS_PAGE_SIZE,
+            session_info_value,
+        );
+        let mut result = serde_json::Map::with_capacity(2);
+        result.insert("sessions".to_string(), Value::Array(page));
+        result.insert(
+            "nextCursor".to_string(),
+            next_cursor.map_or(Value::Null, Value::String),
+        );
+        AcpResponse::success(request.id, Value::Object(result))
     }
 
     fn replay_session_history(&self, state: &SessionState) {
@@ -352,66 +387,43 @@ impl HermesAcpHandler {
         ))
     }
 
-    async fn execute_prompt_turn(
+    async fn run_prompt_executor(
         &self,
         session_id: &str,
-        user_text: String,
-        user_content: Value,
-    ) -> Result<Option<Usage>, String> {
-        let mut history = self
-            .session_manager
-            .get_session(session_id)
-            .map(|s| s.history)
-            .unwrap_or_default();
-        history.push(json!({
-            "role": "user",
-            "content": user_content,
-        }));
-        self.session_manager
-            .set_history(session_id, history.clone());
+        session_snapshot: Arc<SessionState>,
+        user_text: &str,
+    ) -> Result<PromptExecutionOutput, String> {
+        if let Some(executor) = &self.prompt_executor {
+            return executor
+                .execute_prompt(&session_snapshot, user_text, &session_snapshot.history)
+                .await;
+        }
+        let turn = session_snapshot
+            .history
+            .iter()
+            .filter(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+            .count();
+        let snippet = user_text.chars().take(200).collect::<String>();
+        Ok(PromptExecutionOutput {
+            response_text: format!(
+                "ACP session {} processed turn {}.\n\n{}",
+                session_id, turn, snippet
+            ),
+            usage: None,
+            total_turns: Some(1),
+            events: Vec::new(),
+            streamed_text: false,
+        })
+    }
 
-        self.event_sink
-            .push(AcpEvent::thinking(session_id, "Processing prompt..."));
-        let session_snapshot = self
-            .session_manager
-            .get_session(session_id)
-            .ok_or_else(|| format!("Session not found: {session_id}"))?;
-
-        let prompt_result = if let Some(executor) = &self.prompt_executor {
-            executor
-                .execute_prompt(&session_snapshot, &user_text, &history)
-                .await
-        } else {
-            let turn = history
-                .iter()
-                .filter(|m| {
-                    m.get("role")
-                        .and_then(|v| v.as_str())
-                        .map(|r| r == "user")
-                        .unwrap_or(false)
-                })
-                .count();
-            let snippet = user_text.chars().take(200).collect::<String>();
-            Ok(PromptExecutionOutput {
-                response_text: format!(
-                    "ACP session {} processed turn {}.\n\n{}",
-                    session_id, turn, snippet
-                ),
-                usage: None,
-                total_turns: Some(1),
-                events: Vec::new(),
-                streamed_text: false,
-            })
-        }?;
-
-        let PromptExecutionOutput {
-            response_text,
-            usage,
-            total_turns,
-            events,
-            streamed_text,
-        } = prompt_result;
-
+    fn emit_prompt_output_events(
+        &self,
+        session_id: &str,
+        response_text: &str,
+        total_turns: Option<u32>,
+        events: Vec<AcpEvent>,
+        streamed_text: bool,
+    ) {
         let streamed_message = streamed_text
             || events.iter().any(|event| {
                 matches!(
@@ -422,33 +434,61 @@ impl HermesAcpHandler {
         for event in events {
             self.event_sink.push(event);
         }
-
-        let response_text = response_text.trim().to_string();
         if !response_text.is_empty() && !streamed_message {
             // One event: a delta and a completion would each reach the
             // client as an agent_message_chunk and show the reply twice.
             self.event_sink
-                .push(AcpEvent::message_complete(session_id, &response_text));
+                .push(AcpEvent::message_complete(session_id, response_text));
         }
         self.event_sink.push(AcpEvent::step_complete(
             session_id,
             total_turns.unwrap_or(1),
         ));
+    }
 
-        history.push(json!({
-            "role": "assistant",
-            "content": response_text,
-        }));
-        self.session_manager.set_history(session_id, history);
-
-        if let Some(usage) = usage.as_ref() {
+    fn record_prompt_turn_output(
+        &self,
+        session_id: &str,
+        output: PromptExecutionOutput,
+    ) -> Option<Usage> {
+        let response_text = output.response_text.trim().to_string();
+        self.emit_prompt_output_events(
+            session_id,
+            &response_text,
+            output.total_turns,
+            output.events,
+            output.streamed_text,
+        );
+        self.session_manager.append_history(
+            session_id,
+            history_message_value("assistant", Value::String(response_text)),
+        );
+        if let Some(usage) = output.usage.as_ref() {
             self.session_manager
                 .add_usage(session_id, usage.input_tokens, usage.output_tokens);
         }
         self.session_manager.save_session(session_id);
         self.emit_session_info_update(session_id);
+        output.usage
+    }
 
-        Ok(usage)
+    async fn execute_prompt_turn(
+        &self,
+        session_id: &str,
+        user_text: String,
+        user_content: Value,
+    ) -> Result<Option<Usage>, String> {
+        let session_snapshot = self
+            .session_manager
+            .append_history_and_snapshot(session_id, history_message_value("user", user_content));
+        self.event_sink
+            .push(AcpEvent::thinking(session_id, "Processing prompt..."));
+        let session_snapshot =
+            session_snapshot.ok_or_else(|| format!("Session not found: {session_id}"))?;
+        let prompt_result = self
+            .run_prompt_executor(session_id, session_snapshot, &user_text)
+            .await?;
+        Ok(self.record_prompt_turn_output(session_id, prompt_result))
     }
 
     fn handle_slash_command(&self, text: &str, session_id: &str) -> Option<String> {

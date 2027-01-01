@@ -184,32 +184,65 @@ fn format_token_count_plain(value: u64) -> String {
     out.chars().rev().collect()
 }
 
+fn append_bounded_title_word(
+    out: &mut String,
+    char_count: &mut usize,
+    byte_len_at_77: &mut usize,
+    word: &str,
+) -> bool {
+    let needs_space = *char_count > 0;
+    let mut push_ch = |ch: char| -> bool {
+        if *char_count == 80 {
+            out.truncate(*byte_len_at_77);
+            out.push_str("...");
+            return false;
+        }
+        out.push(ch);
+        *char_count += 1;
+        if *char_count == 77 {
+            *byte_len_at_77 = out.len();
+        }
+        true
+    };
+    if needs_space && !push_ch(' ') {
+        return false;
+    }
+    word.chars().all(push_ch)
+}
+
+fn bounded_title_from_words<'a>(words: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut out = String::new();
+    let mut char_count = 0usize;
+    let mut byte_len_at_77 = 0usize;
+    for word in words {
+        if out.is_empty() {
+            out.reserve(80);
+        }
+        if !append_bounded_title_word(&mut out, &mut char_count, &mut byte_len_at_77, word) {
+            return Some(out);
+        }
+    }
+    (char_count > 0).then_some(out)
+}
+
 fn session_title_from_history(history: &[Value]) -> Option<String> {
     history.iter().find_map(|message| {
-        let role = message.get("role").and_then(Value::as_str)?;
-        if role != "user" {
+        if message.get("role").and_then(Value::as_str)? != "user" {
             return None;
         }
         let content = message.get("content")?;
-        let text = if let Some(text) = content.as_str() {
-            text.to_string()
+        if let Some(text) = content.as_str() {
+            bounded_title_from_words(text.split_whitespace())
         } else if let Some(parts) = content.as_array() {
-            parts
-                .iter()
-                .filter_map(|part| part.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join(" ")
+            bounded_title_from_words(
+                parts
+                    .iter()
+                    .filter_map(|part| part.get("text").and_then(Value::as_str))
+                    .flat_map(str::split_whitespace),
+            )
         } else {
-            String::new()
-        };
-        let title = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        (!title.is_empty()).then(|| {
-            if title.chars().count() > 80 {
-                format!("{}...", title.chars().take(77).collect::<String>())
-            } else {
-                title
-            }
-        })
+            None
+        }
     })
 }
 
@@ -223,21 +256,40 @@ fn session_display_title(session: &SessionState) -> Option<String> {
         .or_else(|| session_title_from_history(&session.history))
 }
 
+fn opt_str_value(value: Option<&str>) -> Value {
+    value.map_or(Value::Null, |s| Value::String(s.to_string()))
+}
+
+fn history_message_value(role: &str, content: Value) -> Value {
+    let mut map = serde_json::Map::with_capacity(2);
+    map.insert("role".to_string(), Value::String(role.to_string()));
+    map.insert("content".to_string(), content);
+    Value::Object(map)
+}
+
+fn session_info_value_with_title(session: &SessionState, title: Option<String>) -> Value {
+    let mut map = serde_json::Map::with_capacity(14);
+    let mut put = |k: &str, v: Value| {
+        map.insert(k.to_string(), v);
+    };
+    put("sessionId", Value::String(session.session_id.clone()));
+    put("session_id", Value::String(session.session_id.clone()));
+    put("cwd", Value::String(session.cwd.clone()));
+    put("model", opt_str_value(session.model.as_deref()));
+    put("provider", opt_str_value(session.provider.as_deref()));
+    put("apiMode", opt_str_value(session.api_mode.as_deref()));
+    put("baseUrl", opt_str_value(session.base_url.as_deref()));
+    put("profile", opt_str_value(session.profile.as_deref()));
+    put("home", opt_str_value(session.home.as_deref()));
+    put("phase", Value::String(session.phase.as_str().to_string()));
+    put("historyLen", Value::from(session.history.len()));
+    put("createdAt", Value::String(session.created_at.to_string()));
+    put("updatedAt", Value::String(session.updated_at.to_string()));
+    put("title", title.map_or(Value::Null, Value::String));
+    Value::Object(map)
+}
+
 fn session_info_value(session: &SessionState) -> Value {
-    json!({
-        "sessionId": session.session_id,
-        "session_id": session.session_id,
-        "cwd": session.cwd,
-        "model": session.model,
-        "provider": session.provider,
-        "apiMode": session.api_mode,
-        "baseUrl": session.base_url,
-        "profile": session.profile,
-        "home": session.home,
-        "phase": session.phase,
-        "historyLen": session.history.len(),
-        "createdAt": session.created_at.to_string(),
-        "updatedAt": session.updated_at.to_string(),
-        "title": session_display_title(session),
-    })
+    let title = session_display_title(session);
+    session_info_value_with_title(session, title)
 }

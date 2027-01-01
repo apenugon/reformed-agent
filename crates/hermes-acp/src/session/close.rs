@@ -5,7 +5,7 @@
 //! once, and a turn it was running ends as a cancelled turn.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hermes_core::sync::MutexExt;
@@ -56,7 +56,7 @@ impl SessionManager {
         };
         // Prompts waiting out a cancelled turn wake and find no session.
         self.turn_ended.notify_waiters();
-        Some(state)
+        Some(Arc::unwrap_or_clone(state))
     }
 
     /// Wait up to `limit` for the turn a closed session was running to end;
