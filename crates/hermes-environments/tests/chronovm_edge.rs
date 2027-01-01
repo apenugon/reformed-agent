@@ -375,8 +375,6 @@ async fn maps_http_408_504_and_client_deadline_to_timeout_error() {
 #[cfg(unix)]
 #[tokio::test]
 async fn paged_reads_select_in_sandbox_preserve_failures_and_ignore_outside_invalid_utf8() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = tempfile::tempdir().unwrap();
     let large_path = dir.path().join("large_mixed.bin");
     let mut raw = Vec::new();
@@ -403,17 +401,7 @@ async fn paged_reads_select_in_sandbox_preserve_failures_and_ignore_outside_inva
 
     let exact_path = dir.path().join("exact.txt");
     std::fs::write(&exact_path, "first\r\nsecond\n").unwrap();
-
-    let ro_dir = dir.path().join("readonly");
-    std::fs::create_dir(&ro_dir).unwrap();
-    let protected_path = ro_dir.join("keep.txt");
-    std::fs::write(&protected_path, "original-bytes").unwrap();
-    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-
     let missing_path = dir.path().join("does-not-exist.txt");
-    let out_path = dir.path().join("sub").join("written.txt");
-    let missing_dir = dir.path().join("no-such-workdir");
-    let touched_marker = dir.path().join("should-not-exist");
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backend = backend(&listener, 1024);
@@ -421,7 +409,7 @@ async fn paged_reads_select_in_sandbox_preserve_failures_and_ignore_outside_inva
 
     let server = tokio::spawn(async move {
         let mut sizes = Vec::new();
-        for _ in 0..12 {
+        for _ in 0..6 {
             let (_req, len) = respond_by_running_sh_in(&listener, &cwd).await;
             sizes.push(len);
         }
@@ -472,7 +460,42 @@ async fn paged_reads_select_in_sandbox_preserve_failures_and_ignore_outside_inva
     assert!(matches!(bad_utf8, AgentError::Io(_)));
     assert!(bad_utf8.to_string().contains("UTF-8"));
 
-    // 7. Nested atomic write_file + file_exists (present & missing).
+    let sizes = server.await.unwrap();
+    assert!(
+        sizes[0] < 512,
+        "expected small page transfer, got {} bytes",
+        sizes[0]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn writes_relative_nested_and_preserves_original_bytes_on_failure_and_bad_cd() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ro_dir = dir.path().join("readonly");
+    std::fs::create_dir(&ro_dir).unwrap();
+    let protected_path = ro_dir.join("keep.txt");
+    std::fs::write(&protected_path, "original-bytes").unwrap();
+    std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let missing_path = dir.path().join("does-not-exist.txt");
+    let out_path = dir.path().join("sub").join("written.txt");
+    let missing_dir = dir.path().join("no-such-workdir");
+    let touched_marker = dir.path().join("should-not-exist");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend = backend(&listener, 1024);
+    let cwd = dir.path().to_path_buf();
+
+    let server = tokio::spawn(async move {
+        for _ in 0..6 {
+            let _ = respond_by_running_sh_in(&listener, &cwd).await;
+        }
+    });
+
+    // 1-3. Nested atomic write_file + file_exists (present & missing).
     backend
         .write_file(out_path.to_str().unwrap(), "hello 'world'\n")
         .await
@@ -490,7 +513,7 @@ async fn paged_reads_select_in_sandbox_preserve_failures_and_ignore_outside_inva
         .await
         .unwrap());
 
-    // 8. Relative bare filename stages beside destination (`.`), not `/`.
+    // 4. Relative bare filename stages beside destination (`.`), not `/`.
     backend
         .write_file("notes.txt", "relative-ok\n")
         .await
@@ -500,7 +523,7 @@ async fn paged_reads_select_in_sandbox_preserve_failures_and_ignore_outside_inva
         "relative-ok\n"
     );
 
-    // 9. Failed replacement in a read-only directory leaves original bytes intact.
+    // 5. Failed replacement in a read-only directory leaves original bytes intact.
     let fail_write = backend
         .write_file(protected_path.to_str().unwrap(), "corrupted")
         .await
@@ -511,7 +534,7 @@ async fn paged_reads_select_in_sandbox_preserve_failures_and_ignore_outside_inva
         "original-bytes"
     );
 
-    // 10. Failed workdir cd must abort before running compound commands (`;`).
+    // 6. Failed workdir cd must abort before running compound commands (`;`).
     let bad_cd = backend
         .execute_command(
             &format!("echo ready; touch {}", touched_marker.display()),
@@ -525,14 +548,7 @@ async fn paged_reads_select_in_sandbox_preserve_failures_and_ignore_outside_inva
     assert_ne!(bad_cd.exit_code, 0);
     assert!(!touched_marker.exists(), "command ran after failed cd");
 
-    let sizes = server.await.unwrap();
-    assert!(
-        sizes[0] < 512,
-        "expected small page transfer, got {} bytes",
-        sizes[0]
-    );
-
-    // Restore permissions so tempdir cleanup succeeds cleanly.
+    server.await.unwrap();
     let _ = std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755));
 }
 
