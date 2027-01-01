@@ -409,17 +409,37 @@ fn linked_read_sources<'a>(
     sources
 }
 
+fn line_has_other_key(line: &str, answer: &str, keys: &[String]) -> bool {
+    line.split(|c: char| c.is_whitespace() || matches!(c, ',' | '|' | '=' | ':'))
+        .map(|f| f.trim_matches(['"', '\'']))
+        .any(|f| {
+            !f.is_empty()
+                && f != answer
+                && (is_lookup_code_key(f) || f.bytes().all(|b| b.is_ascii_digit()))
+                && !keys.iter().any(|k| k.eq_ignore_ascii_case(f))
+        })
+}
+
+fn linked_report_matches_answer(text: &str, answer: &str, keys: &[String]) -> bool {
+    text.lines()
+        .any(|line| line_contains_field(line, answer) && !line_has_other_key(line, answer, keys))
+}
+
 fn linked_read_call_idx(ctx: &ReadMatchCtx<'_>, record: &ReadRecord) -> Option<usize> {
     match &record.evidence {
-        ReadEvidence::Matching(call_idx) => Some(*call_idx),
-        ReadEvidence::Text(call_idx, _, text) if !ctx.lookup_keys.is_empty() => {
-            let key_in_report = ctx.lookup_keys.iter().any(|k| mentions_lookup_key(text, k));
-            (!key_in_report
-                && ctx
-                    .value
-                    .is_some_and(|answer| read_contains_value_only(answer, text)))
-            .then_some(*call_idx)
+        ReadEvidence::Matching(call_idx, text) => {
+            if ctx.lookup_keys.is_empty() {
+                Some(*call_idx)
+            } else {
+                ctx.value
+                    .is_some_and(|ans| linked_report_matches_answer(text, ans, ctx.lookup_keys))
+                    .then_some(*call_idx)
+            }
         }
+        ReadEvidence::Text(call_idx, _, text) if !ctx.lookup_keys.is_empty() => ctx
+            .value
+            .is_some_and(|ans| linked_report_matches_answer(text, ans, ctx.lookup_keys))
+            .then_some(*call_idx),
         _ => None,
     }
 }

@@ -82,10 +82,6 @@ fn line_contains_field(line: &str, needle: &str) -> bool {
         .any(|f| f == needle)
 }
 
-fn read_contains_value_only(answer: &str, result: &str) -> bool {
-    result.lines().any(|line| line_contains_field(line, answer))
-}
-
 // For a value-only reply, repeating the tool name or the path would itself be
 // an error. Only count a whole field in a successful read. If the user supplied
 // a numeric record identifier, it must appear on the same line.
@@ -165,7 +161,10 @@ fn requested_read_paths(
     let mut words = Vec::new();
     let mut previous = None;
     for token in TOKENS.find_iter(user) {
-        if token.as_str().starts_with('*') && !token.as_str().ends_with('*') {
+        let trimmed = token
+            .as_str()
+            .trim_end_matches(['.', ',', ';', ':', '?', '!', ')', ']']);
+        if trimmed.starts_with('*') && !trimmed.ends_with('*') {
             continue;
         }
         let raw = token.as_str().trim_matches(['(', '[', '*', '?', '!']);
@@ -271,7 +270,7 @@ fn evaluate_read_targets(
             .map(Vec::as_slice)
             .unwrap_or_default();
         let call = results.iter().find_map(|r| match r.evidence {
-            ReadEvidence::Matching(idx) => Some(idx),
+            ReadEvidence::Matching(idx, _) => Some(idx),
             _ => None,
         });
         if call.is_none()

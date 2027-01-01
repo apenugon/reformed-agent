@@ -6,7 +6,7 @@ enum ReadEvidence {
     Missing(usize),
     Structured(usize, String),
     Text(usize, usize, String),
-    Matching(usize),
+    Matching(usize, String),
 }
 
 struct ReadRecord {
@@ -103,7 +103,7 @@ fn read_evidence(
         return ReadEvidence::Structured(result, text.to_string());
     }
     if value.is_some_and(|answer| read_contains_requested_value(user, answer, text)) {
-        ReadEvidence::Matching(call)
+        ReadEvidence::Matching(call, text.to_string())
     } else {
         ReadEvidence::Text(call, result, text.to_string())
     }
@@ -272,7 +272,7 @@ fn branch_reads_satisfy(
     let all_ordered_text = records.iter().all(|r| {
         matches!(
             r.evidence,
-            ReadEvidence::Matching(start) | ReadEvidence::Text(start, _, _)
+            ReadEvidence::Matching(start, _) | ReadEvidence::Text(start, _, _)
                 if after_idx.is_none_or(|m| start > m)
         )
     });
@@ -281,7 +281,7 @@ fn branch_reads_satisfy(
     }
     records
         .iter()
-        .any(|r| matches!(r.evidence, ReadEvidence::Matching(_)))
+        .any(|r| matches!(r.evidence, ReadEvidence::Matching(_, _)))
         || (cite_file && names_read_file(answer, token))
 }
 

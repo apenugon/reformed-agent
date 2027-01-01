@@ -442,11 +442,31 @@ mod requested_read_tests {
         ));
         verb_pat.extend(read("r1", "/work/report-b.txt", "result=ACORN\n"));
         assert!(!retry(&verb_pat, "ACORN"));
+    }
 
+    #[test]
+    fn multi_row_reports_and_emphasized_filenames_stay_grounded() {
         let row_prompt = "Use read_file on /work/index.txt for record 412. Read the report it points to. Return only the code.";
         let mut multi_row = lookup(row_prompt, "/work/index.txt", "412=/work/a.txt\n");
         multi_row.extend(read("r2", "/work/a.txt", "412,CEDAR\n413,MAPLE\n"));
         assert!(retry(&multi_row, "MAPLE"));
         assert!(!retry(&multi_row, "CEDAR"));
+
+        let mut hdr_row = lookup(row_prompt, "/work/index.txt", "412=/work/a.txt\n");
+        hdr_row.extend(read("r2", "/work/a.txt", "record=412\nresult=CEDAR\n"));
+        assert!(!retry(&hdr_row, "CEDAR"));
+
+        let alpha_prompt = "Use read_file on /work/index.txt for CASE412. Read the report it points to. Return only the code.";
+        let mut alpha_row = lookup(alpha_prompt, "/work/index.txt", "CASE412=/work/a.txt\n");
+        alpha_row.extend(read("r2", "/work/a.txt", "CASE412,CEDAR\nCASE413,MAPLE\n"));
+        assert!(retry(&alpha_row, "MAPLE"));
+        assert!(!retry(&alpha_row, "CEDAR"));
+
+        let emph = lookup(
+            "Use read_file on colours.txt and **selection.txt**. Return only the colour.",
+            "colours.txt",
+            "west=BLUE\n",
+        );
+        assert!(retry(&emph, "BLUE"));
     }
 }
