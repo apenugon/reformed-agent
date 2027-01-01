@@ -8,6 +8,56 @@ use super::*;
 use hermes_core::{Message, MessageRole, UsageStats};
 use rusqlite::{params, Connection};
 
+const LEGACY_SCHEMA_SQL: &str = "CREATE TABLE sessions (
+    id TEXT PRIMARY KEY,
+    model TEXT,
+    platform TEXT DEFAULT 'cli',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    title TEXT,
+    message_count INTEGER DEFAULT 0,
+    system_prompt TEXT,
+    parent_session_id TEXT,
+    model_config TEXT,
+    end_reason TEXT,
+    ended_at TEXT,
+    rewind_count INTEGER NOT NULL DEFAULT 0,
+    spent_usd REAL NOT NULL DEFAULT 0,
+    budget_pending INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT,
+    tool_call_id TEXT,
+    name TEXT,
+    tool_calls TEXT,
+    reasoning_content TEXT,
+    created_at TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    FOREIGN KEY (session_id) REFERENCES sessions(id)
+);
+CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE request_usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX idx_messages_session ON messages(session_id);
+CREATE INDEX idx_request_usage_session ON request_usage(session_id, id);
+CREATE INDEX idx_messages_session_active ON messages(session_id, active, id);
+INSERT INTO sessions (id, model, platform, created_at, updated_at, message_count)
+    VALUES ('legacy-1', 'gpt-5', 'cli', '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z', 1);
+INSERT INTO messages (session_id, role, content, created_at, active)
+    VALUES ('legacy-1', 'user', 'legacy index upgrade needle', '2026-01-01T00:00:00Z', 1);";
+
 fn query_plan(conn: &Connection, sql: &str, args: &[&dyn rusqlite::ToSql]) -> Vec<String> {
     let plan_sql = format!("EXPLAIN QUERY PLAN {sql}");
     let mut stmt = conn.prepare(&plan_sql).unwrap();
@@ -21,63 +71,42 @@ fn plan_contains(plan: &[String], needle: &str) -> bool {
     plan.iter().any(|step| step.contains(needle))
 }
 
+fn seed_index_plan_sessions(conn: &Connection) {
+    for i in 0..40 {
+        let ts = format!("2026-05-01T10:{:02}:00Z", i % 60);
+        let parent = (i > 0 && i % 5 == 0).then(|| format!("s-{:03}", i - 1));
+        let end_reason = (i % 5 == 4).then_some("compression");
+        conn.execute(
+            "INSERT INTO sessions (id, model, platform, created_at, updated_at, parent_session_id, end_reason)
+             VALUES (?1, 'gpt-5', 'desktop', ?2, ?2, ?3, ?4)",
+            params![format!("s-{i:03}"), ts, parent, end_reason],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (session_id, role, content, created_at, active)
+             VALUES (?1, 'user', 'hello', ?2, 1)",
+            params![format!("s-{i:03}"), ts],
+        )
+        .unwrap();
+    }
+}
+
+fn pooled_sync_mode(store: &SessionPersistence) -> i64 {
+    let guard = store.lock_pool();
+    guard
+        .as_ref()
+        .expect("pool initialized")
+        .conn
+        .query_row("PRAGMA synchronous", [], |row| row.get(0))
+        .unwrap()
+}
+
 #[test]
 fn legacy_db_without_secondary_indexes_upgrades_cleanly_in_one_transaction() {
     let tmp = tempfile::tempdir().unwrap();
     let db_path = tmp.path().join("sessions.db");
     let conn = Connection::open(&db_path).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE sessions (
-            id TEXT PRIMARY KEY,
-            model TEXT,
-            platform TEXT DEFAULT 'cli',
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            title TEXT,
-            message_count INTEGER DEFAULT 0,
-            system_prompt TEXT,
-            parent_session_id TEXT,
-            model_config TEXT,
-            end_reason TEXT,
-            ended_at TEXT,
-            rewind_count INTEGER NOT NULL DEFAULT 0,
-            spent_usd REAL NOT NULL DEFAULT 0,
-            budget_pending INTEGER NOT NULL DEFAULT 0
-        );
-        CREATE TABLE messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            session_id TEXT NOT NULL,
-            role TEXT NOT NULL,
-            content TEXT,
-            tool_call_id TEXT,
-            name TEXT,
-            tool_calls TEXT,
-            reasoning_content TEXT,
-            created_at TEXT NOT NULL,
-            active INTEGER NOT NULL DEFAULT 1,
-            FOREIGN KEY (session_id) REFERENCES sessions(id)
-        );
-        CREATE TABLE state_meta (key TEXT PRIMARY KEY, value TEXT);
-        CREATE TABLE request_usage (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            session_id TEXT NOT NULL,
-            provider TEXT NOT NULL DEFAULT '',
-            model TEXT NOT NULL DEFAULT '',
-            prompt_tokens INTEGER NOT NULL DEFAULT 0,
-            completion_tokens INTEGER NOT NULL DEFAULT 0,
-            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-            cache_write_tokens INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL
-        );
-        CREATE INDEX idx_messages_session ON messages(session_id);
-        CREATE INDEX idx_request_usage_session ON request_usage(session_id, id);
-        CREATE INDEX idx_messages_session_active ON messages(session_id, active, id);
-        INSERT INTO sessions (id, model, platform, created_at, updated_at, message_count)
-            VALUES ('legacy-1', 'gpt-5', 'cli', '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z', 1);
-        INSERT INTO messages (session_id, role, content, created_at, active)
-            VALUES ('legacy-1', 'user', 'legacy index upgrade needle', '2026-01-01T00:00:00Z', 1);",
-    )
-    .unwrap();
+    conn.execute_batch(LEGACY_SCHEMA_SQL).unwrap();
     assert!(!SessionPersistence::base_schema_ready(&conn).unwrap());
     drop(conn);
 
@@ -121,29 +150,12 @@ fn legacy_db_without_secondary_indexes_upgrades_cleanly_in_one_transaction() {
 }
 
 #[test]
-fn explain_query_plan_uses_secondary_indexes_for_hot_queries() {
+fn explain_query_plan_uses_list_and_interactive_indexes() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionPersistence::new(tmp.path());
     store.ensure_db().unwrap();
-
     let conn = Connection::open(store.db_path()).unwrap();
-    for i in 0..40 {
-        let ts = format!("2026-05-01T10:{:02}:00Z", i % 60);
-        let parent = (i > 0 && i % 5 == 0).then(|| format!("s-{:03}", i - 1));
-        let end_reason = (i % 5 == 4).then_some("compression");
-        conn.execute(
-            "INSERT INTO sessions (id, model, platform, created_at, updated_at, parent_session_id, end_reason)
-             VALUES (?1, 'gpt-5', 'desktop', ?2, ?2, ?3, ?4)",
-            params![format!("s-{i:03}"), ts, parent, end_reason],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO messages (session_id, role, content, created_at, active)
-             VALUES (?1, 'user', 'hello', ?2, 1)",
-            params![format!("s-{i:03}"), ts],
-        )
-        .unwrap();
-    }
+    seed_index_plan_sessions(&conn);
 
     let list_sql = format!(
         "SELECT p.id, p.title, p.platform, p.created_at, p.updated_at, p.message_count,
@@ -160,16 +172,13 @@ fn explain_query_plan_uses_secondary_indexes_for_hot_queries() {
     let list_plan = query_plan(&conn, &list_sql, &[&21i64, &0i64, &120i64]);
     assert!(
         plan_contains(&list_plan, "idx_sessions_created_id"),
-        "expected idx_sessions_created_id in {list_plan:?}"
+        "{list_plan:?}"
     );
     assert!(
         plan_contains(&list_plan, "idx_messages_session_active_role"),
-        "expected idx_messages_session_active_role in {list_plan:?}"
+        "{list_plan:?}"
     );
-    assert!(
-        !plan_contains(&list_plan, "TEMP B-TREE"),
-        "unexpected temp B-tree in list_session_page: {list_plan:?}"
-    );
+    assert!(!plan_contains(&list_plan, "TEMP B-TREE"), "{list_plan:?}");
 
     let recent_interactive_sql = format!(
         "SELECT s.id, s.updated_at FROM sessions s
@@ -182,68 +191,58 @@ fn explain_query_plan_uses_secondary_indexes_for_hot_queries() {
     let interactive_plan = query_plan(&conn, &recent_interactive_sql, &[]);
     assert!(
         plan_contains(&interactive_plan, "idx_sessions_interactive_updated"),
-        "expected idx_sessions_interactive_updated in {interactive_plan:?}"
+        "{interactive_plan:?}"
     );
     assert!(
         plan_contains(
             &interactive_plan,
             "COVERING INDEX idx_messages_session_active_role"
         ),
-        "expected covering message index in {interactive_plan:?}"
+        "{interactive_plan:?}"
     );
+}
+
+#[test]
+fn explain_query_plan_uses_parent_and_recent_indexes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionPersistence::new(tmp.path());
+    store.ensure_db().unwrap();
+    let conn = Connection::open(store.db_path()).unwrap();
+    seed_index_plan_sessions(&conn);
 
     let tip_sql = "SELECT c.id, c.model_config, c.platform
-         FROM sessions c
-         JOIN sessions p ON p.id = c.parent_session_id
-         WHERE c.parent_session_id = ?1
-           AND p.end_reason = 'compression'";
-    let tip_plan = query_plan(&conn, tip_sql, &[&"s-004"]);
-    assert!(
-        plan_contains(&tip_plan, "idx_sessions_parent"),
-        "expected idx_sessions_parent in {tip_plan:?}"
-    );
+         FROM sessions c JOIN sessions p ON p.id = c.parent_session_id
+         WHERE c.parent_session_id = ?1 AND p.end_reason = 'compression'";
+    assert!(plan_contains(
+        &query_plan(&conn, tip_sql, &[&"s-004"]),
+        "idx_sessions_parent"
+    ));
 
-    let prune_update_plan = query_plan(
-        &conn,
-        "UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?1",
-        &[&"s-004"],
-    );
-    assert!(
-        plan_contains(&prune_update_plan, "idx_sessions_parent"),
-        "expected idx_sessions_parent in {prune_update_plan:?}"
-    );
+    let prune_sql = "UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id = ?1";
+    assert!(plan_contains(
+        &query_plan(&conn, prune_sql, &[&"s-004"]),
+        "idx_sessions_parent"
+    ));
 
-    let delete_empty_plan = query_plan(
-        &conn,
-        "DELETE FROM sessions
-         WHERE id = ?1
-           AND NULLIF(TRIM(title), '') IS NULL
+    let delete_empty_sql = "DELETE FROM sessions
+         WHERE id = ?1 AND NULLIF(TRIM(title), '') IS NULL
            AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.session_id = sessions.id)
-           AND NOT EXISTS (SELECT 1 FROM sessions child WHERE child.parent_session_id = sessions.id)",
-        &[&"s-004"],
-    );
-    assert!(
-        plan_contains(&delete_empty_plan, "COVERING INDEX idx_sessions_parent"),
-        "expected covering idx_sessions_parent in {delete_empty_plan:?}"
-    );
+           AND NOT EXISTS (SELECT 1 FROM sessions child WHERE child.parent_session_id = sessions.id)";
+    assert!(plan_contains(
+        &query_plan(&conn, delete_empty_sql, &[&"s-004"]),
+        "COVERING INDEX idx_sessions_parent"
+    ));
 
     let recent_search_plan = query_plan(
         &conn,
         "SELECT s.id, s.updated_at FROM sessions s
          LEFT JOIN sessions p ON p.id = s.parent_session_id
          WHERE COALESCE(s.platform, '') NOT IN ('tool', 'internal')
-         ORDER BY s.updated_at DESC
-         LIMIT ?1",
+         ORDER BY s.updated_at DESC LIMIT ?1",
         &[&128i64],
     );
-    assert!(
-        plan_contains(&recent_search_plan, "idx_sessions_updated"),
-        "expected idx_sessions_updated in {recent_search_plan:?}"
-    );
-    assert!(
-        !plan_contains(&recent_search_plan, "TEMP B-TREE"),
-        "unexpected temp B-tree in recent search: {recent_search_plan:?}"
-    );
+    assert!(plan_contains(&recent_search_plan, "idx_sessions_updated"));
+    assert!(!plan_contains(&recent_search_plan, "TEMP B-TREE"));
 }
 
 #[test]
@@ -251,16 +250,7 @@ fn wal_and_delete_modes_keep_full_synchronous_writes() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionPersistence::new(tmp.path());
     store.ensure_db().unwrap();
-
-    {
-        let guard = store.lock_pool();
-        let pooled = guard.as_ref().expect("pool initialized");
-        let sync_mode: i64 = pooled
-            .conn
-            .query_row("PRAGMA synchronous", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(sync_mode, 2);
-    }
+    assert_eq!(pooled_sync_mode(&store), 2);
 
     let ext = Connection::open(store.db_path()).unwrap();
     let mode: String = ext
@@ -282,17 +272,8 @@ fn wal_and_delete_modes_keep_full_synchronous_writes() {
             .record_request_usage("wal-sess", "anthropic", "model", &usage)
             .unwrap();
     }
-    {
-        let guard = store.lock_pool();
-        let pooled = guard.as_ref().expect("pool initialized");
-        let sync_mode: i64 = pooled
-            .conn
-            .query_row("PRAGMA synchronous", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(sync_mode, 2);
-    }
+    assert_eq!(pooled_sync_mode(&store), 2);
 
-    // Also exercise prune_sessions when the database is in WAL mode.
     store
         .persist_session("wal-old", &[Message::user("old")], None, None, None, None)
         .unwrap();
@@ -304,6 +285,10 @@ fn wal_and_delete_modes_keep_full_synchronous_writes() {
     .unwrap();
     drop(conn);
     assert_eq!(store.prune_sessions(30).unwrap(), 1);
+    assert!(
+        store.lock_pool().is_none(),
+        "prune_sessions must evict pooled handle after deletions"
+    );
     assert_eq!(
         store
             .summarize_session_usage("wal-sess")
@@ -340,34 +325,37 @@ fn wal_pruning_keeps_full_synchronous_writes() {
             );
         })
         .unwrap();
-    assert_eq!(removed, 1);
-    assert_eq!(sync, Some(2));
+    assert_eq!((removed, sync), (1, Some(2)));
+    assert!(store.lock_pool().is_none());
 }
 
 #[test]
-fn pooled_connection_handles_poison_eviction_and_windows_tempdir_cleanup() {
+fn pooled_connection_recovers_from_poison_and_recreation() {
     let tmp = tempfile::tempdir().unwrap();
     let db_path = tmp.path().join("sessions.db");
     let store = SessionPersistence::new(tmp.path());
     store
         .persist_session("s1", &[Message::user("hello")], None, None, None, None)
         .unwrap();
+    assert!(store
+        .lock_pool()
+        .as_ref()
+        .is_some_and(|p| p.watermarks.contains_key("s1")));
 
-    // Simulate a thread panicking while holding the pool mutex; subsequent operations must
-    // recover cleanly without panicking and discard the potentially dirty connection.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _guard = store.pool.lock().unwrap();
         panic!("simulated panic holding pool mutex");
     }));
     assert!(store.pool.is_poisoned());
-    assert_eq!(store.load_session("s1").unwrap().len(), 1);
+    // Recovery must clear poison and drop the potentially dirty pre-panic handle/watermarks.
+    assert!(store.lock_pool().is_none());
     assert!(!store.pool.is_poisoned());
+    assert_eq!(store.load_session("s1").unwrap().len(), 1);
     assert!(store.has_session("s1").unwrap());
     assert!(store.lock_pool().is_some());
 
-    // Overwriting the database with non-SQLite bytes must evict the cached handle cleanly
-    // across both with_ensured_db and with_existing_conn paths.
     store.evict_pooled_connection();
+    assert!(store.lock_pool().is_none());
     std::fs::remove_file(&db_path).unwrap();
     store
         .persist_session(
@@ -380,8 +368,10 @@ fn pooled_connection_handles_poison_eviction_and_windows_tempdir_cleanup() {
         )
         .unwrap();
     assert_eq!(store.load_session("recreated").unwrap().len(), 1);
+}
 
-    // Non-database error via with_existing_conn drops the pooled connection.
+#[test]
+fn pooled_connection_evicts_corrupt_db_and_releases_tempdir_on_drop() {
     let bad_dir = tempfile::tempdir().unwrap();
     let bad_store = SessionPersistence::new(bad_dir.path());
     bad_store
@@ -392,7 +382,6 @@ fn pooled_connection_handles_poison_eviction_and_windows_tempdir_cleanup() {
     assert!(bad_store.get_session_model("ok").is_err());
     assert!(bad_store.lock_pool().is_none());
 
-    // Dropping SessionPersistence releases handles so TempDir deletion succeeds on Windows.
     let wal_tmp = tempfile::tempdir().unwrap();
     {
         let wal_store = SessionPersistence::new(wal_tmp.path());
@@ -420,7 +409,6 @@ fn uncommitted_transaction_and_panic_evict_pooled_connection() {
         .persist_session("s1", &[Message::user("hello")], None, None, None, None)
         .unwrap();
 
-    // Leaving an uncommitted transaction open on Ok must evict and roll back.
     store
         .with_ensured_db(|pooled| {
             pooled
@@ -436,7 +424,6 @@ fn uncommitted_transaction_and_panic_evict_pooled_connection() {
     assert!(store.lock_pool().is_none());
     assert_eq!(store.get_meta("rogue").unwrap(), None);
 
-    // Same invariant for with_existing_conn (pooled then fresh handle).
     for _ in 0..2 {
         store
             .with_existing_conn("open", |conn| {
@@ -451,7 +438,6 @@ fn uncommitted_transaction_and_panic_evict_pooled_connection() {
     }
     assert_eq!(store.get_meta("rogue2").unwrap(), None);
 
-    // Panic inside an open transaction must drop the connection immediately and roll back.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _: Result<(), AgentError> = store.with_ensured_db(|pooled| {
             pooled

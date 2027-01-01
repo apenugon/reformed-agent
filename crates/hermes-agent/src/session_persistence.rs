@@ -323,14 +323,6 @@ impl PooledDb {
         added_bytes: usize,
         max_id: i64,
     ) {
-        let exceeds = self
-            .watermarks
-            .get(&session_id)
-            .is_some_and(|wm| wm.approx_bytes.saturating_add(added_bytes) > MAX_WATERMARK_BYTES);
-        if exceeds {
-            self.remove_watermark(&session_id);
-            return;
-        }
         if let Some(wm) = self.watermarks.get_mut(&session_id) {
             wm.messages.extend(added);
             wm.approx_bytes = wm.approx_bytes.saturating_add(added_bytes);
@@ -344,9 +336,6 @@ impl PooledDb {
 
     fn replace_watermark(&mut self, session_id: String, mut watermark: PrefixWatermark) {
         self.remove_watermark(&session_id);
-        if watermark.approx_bytes > MAX_WATERMARK_BYTES {
-            return;
-        }
         self.watermark_clock = self.watermark_clock.wrapping_add(1);
         watermark.last_used = self.watermark_clock;
         self.total_watermark_bytes = self
@@ -2289,6 +2278,10 @@ mod perf_tests;
 #[cfg(test)]
 #[path = "session_persistence/watermark_perf_tests.rs"]
 mod watermark_perf_tests;
+
+#[cfg(test)]
+#[path = "session_persistence/watermark_boundary_tests.rs"]
+mod watermark_boundary_tests;
 
 #[cfg(test)]
 mod tests;

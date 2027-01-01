@@ -173,6 +173,31 @@ impl SessionPersistence {
         self.persist_conversation_result(session_id, None, result, settings, "desktop")
     }
 
+    fn patch_prompt_settings(
+        tx: &rusqlite::Transaction<'_>,
+        session_id: &str,
+        has_system_prompt: bool,
+        settings: PromptSettings<'_>,
+        conversation: Option<&str>,
+    ) -> Result<(), AgentError> {
+        let mut patch = serde_json::json!({
+            "_legacy_prompt_model": null,
+            "_prompt_model": has_system_prompt.then_some(settings.model),
+            "_prompt_personality": settings.personality,
+        });
+        if let Some(id) = conversation {
+            patch["_conversation"] = id.into();
+        }
+        tx.execute(
+            "UPDATE sessions SET model_config = json_patch(
+                 CASE WHEN json_valid(model_config) THEN model_config ELSE '{}' END, ?2)
+             WHERE id = ?1",
+            rusqlite::params![session_id, patch.to_string()],
+        )
+        .map_err(|e| AgentError::Io(format!("Failed to save prompt settings: {e}")))?;
+        Ok(())
+    }
+
     /// Move a previous conversation out of the live row before saving the new
     /// one. Late replies go to the row already moved for that conversation.
     fn persist_conversation_result(
@@ -192,11 +217,10 @@ impl SessionPersistence {
                 Some(id) => Self::conversation_row(tx, session_key, id).map_err(failed)?,
                 None => (session_key, None),
             };
-            let existing_watermark = if moved_id.is_some() {
-                None
-            } else {
-                watermarks.get(session_id)
-            };
+            let existing_watermark = moved_id
+                .is_none()
+                .then(|| watermarks.get(session_id))
+                .flatten();
             let watermark = Self::upsert_session_cached(
                 tx,
                 existing_watermark,
@@ -212,21 +236,13 @@ impl SessionPersistence {
             }
             // A desktop question can change sessions.model before the next
             // prompt loads. Record which settings actually built this prompt.
-            let mut patch = serde_json::json!({
-                "_legacy_prompt_model": null,
-                "_prompt_model": system_prompt.as_ref().map(|_| settings.model),
-                "_prompt_personality": settings.personality,
-            });
-            if let Some(id) = conversation {
-                patch["_conversation"] = id.into();
-            }
-            tx.execute(
-                "UPDATE sessions SET model_config = json_patch(
-                     CASE WHEN json_valid(model_config) THEN model_config ELSE '{}' END, ?2)
-                 WHERE id = ?1",
-                rusqlite::params![session_id, patch.to_string()],
-            )
-            .map_err(|e| AgentError::Io(format!("Failed to save prompt settings: {e}")))?;
+            Self::patch_prompt_settings(
+                tx,
+                session_id,
+                system_prompt.is_some(),
+                settings,
+                conversation,
+            )?;
             if let Some(moved) = moved_id {
                 pending.push((moved, WatermarkUpdate::Remove));
             }
@@ -993,6 +1009,23 @@ impl SessionPersistence {
         Ok(())
     }
 
+    fn active_message_count_and_max_id(
+        conn: &rusqlite::Connection,
+        session_id: &str,
+    ) -> Result<(i64, i64), AgentError> {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT COUNT(*), COALESCE(MAX(id), 0)
+                 FROM messages
+                 WHERE session_id = ?1 AND active = 1",
+            )
+            .map_err(Self::sql_io_err("Failed to sync session messages"))?;
+        stmt.query_row(rusqlite::params![session_id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .map_err(Self::sql_io_err("Failed to sync session messages"))
+    }
+
     fn try_append_with_watermark(
         conn: &rusqlite::Connection,
         session_id: &str,
@@ -1009,19 +1042,7 @@ impl SessionPersistence {
         {
             return Ok(None);
         }
-        let (db_count, db_max_id): (i64, i64) = {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT COUNT(*), COALESCE(MAX(id), 0)
-                     FROM messages
-                     WHERE session_id = ?1 AND active = 1",
-                )
-                .map_err(Self::sql_io_err("Failed to sync session messages"))?;
-            stmt.query_row(rusqlite::params![session_id], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .map_err(Self::sql_io_err("Failed to sync session messages"))?
-        };
+        let (db_count, db_max_id) = Self::active_message_count_and_max_id(conn, session_id)?;
         if db_count != prefix_len as i64 || db_max_id != wm.max_id {
             return Ok(None);
         }
@@ -1069,7 +1090,7 @@ impl SessionPersistence {
         let (matched, last_matched_id) =
             Self::trim_diverged_active_messages_with_last_id(conn, session_id, messages)
                 .map_err(Self::sql_io_err("Failed to sync session messages"))?;
-        let max_id = if matched < messages.len() {
+        let max_id = if matched != messages.len() {
             let now = hermes_core::time::now_rfc3339();
             Self::insert_messages_returning_last_id(
                 conn,
