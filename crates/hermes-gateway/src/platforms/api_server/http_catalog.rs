@@ -703,9 +703,183 @@ fn toolsets_response_body_for_config(cfg: &hermes_config::GatewayConfig) -> serd
     })
 }
 
+const TOOLSETS_RACY_MTIME_GUARD: Duration = Duration::from_secs(2);
+
+struct ToolsetsCatalogSnapshot {
+    #[cfg(test)]
+    body: Arc<serde_json::Value>,
+    http_response: Arc<String>,
+}
+
+struct CachedToolsetsCatalog {
+    home_dir: std::path::PathBuf,
+    ignore_user_config: bool,
+    managed_dir: Option<std::path::PathBuf>,
+    watched_stamps: Vec<PathStamp>,
+    snapshot: ToolsetsCatalogSnapshot,
+}
+
+#[derive(Default)]
+struct ToolsetsCatalogCache {
+    entry: Option<CachedToolsetsCatalog>,
+    #[cfg(test)]
+    rebuilds: usize,
+}
+
+static TOOLSETS_CATALOG_CACHE: std::sync::LazyLock<std::sync::Mutex<ToolsetsCatalogCache>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(ToolsetsCatalogCache::default()));
+
+fn is_safe_mtime(modified: Option<std::time::SystemTime>, now: std::time::SystemTime) -> bool {
+    modified.is_some_and(|mtime| {
+        now.duration_since(mtime)
+            .is_ok_and(|age| age >= TOOLSETS_RACY_MTIME_GUARD)
+    })
+}
+
+fn path_stamp_matches_non_racy(expected: &PathStamp, now: std::time::SystemTime) -> bool {
+    match std::fs::metadata(&expected.path) {
+        Ok(meta) => {
+            let modified = meta.modified().ok();
+            expected.exists
+                && modified == expected.modified
+                && meta.len() == expected.len
+                && is_safe_mtime(modified, now)
+        }
+        Err(_) => !expected.exists,
+    }
+}
+
+fn active_toolsets_config_scope() -> (std::path::PathBuf, bool, Option<std::path::PathBuf>) {
+    let home_dir = std::env::var_os("HERMES_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(hermes_config::paths::hermes_home);
+    (
+        home_dir,
+        hermes_config::user_config_ignored(),
+        hermes_config::managed_scope_dir(),
+    )
+}
+
+fn toolsets_watched_stamps(
+    home_dir: &Path,
+    ignore_user_config: bool,
+    managed_dir: Option<&Path>,
+) -> Vec<PathStamp> {
+    let mut stamps = Vec::with_capacity(5);
+    if !ignore_user_config {
+        for name in ["gateway.json", "config.yaml", "cli-config.yaml", ".env"] {
+            stamps.push(read_path_stamp(&home_dir.join(name)));
+        }
+    }
+    if let Some(dir) = managed_dir {
+        stamps.push(read_path_stamp(&dir.join("config.yaml")));
+    }
+    stamps
+}
+
+impl ToolsetsCatalogCache {
+    fn is_fresh(
+        &self,
+        home_dir: &Path,
+        ignore_user_config: bool,
+        managed_dir: Option<&Path>,
+        now: std::time::SystemTime,
+    ) -> bool {
+        let Some(cached) = self.entry.as_ref() else {
+            return false;
+        };
+        cached.home_dir == home_dir
+            && cached.ignore_user_config == ignore_user_config
+            && cached.managed_dir.as_deref() == managed_dir
+            && cached
+                .watched_stamps
+                .iter()
+                .all(|stamp| path_stamp_matches_non_racy(stamp, now))
+    }
+
+    fn get_or_load_at(
+        &mut self,
+        home_dir: &Path,
+        ignore_user_config: bool,
+        managed_dir: Option<&Path>,
+        now: std::time::SystemTime,
+        load: impl FnOnce() -> hermes_config::GatewayConfig,
+    ) -> &ToolsetsCatalogSnapshot {
+        if !self.is_fresh(home_dir, ignore_user_config, managed_dir, now) {
+            let watched_stamps = toolsets_watched_stamps(home_dir, ignore_user_config, managed_dir);
+            let cfg = load();
+            let body = toolsets_response_body_for_config(&cfg);
+            let http_response = Arc::new(http_response(
+                HTTP_OK,
+                "application/json",
+                &body.to_string(),
+            ));
+            self.entry = Some(CachedToolsetsCatalog {
+                home_dir: home_dir.to_path_buf(),
+                ignore_user_config,
+                managed_dir: managed_dir.map(Path::to_path_buf),
+                watched_stamps,
+                snapshot: ToolsetsCatalogSnapshot {
+                    #[cfg(test)]
+                    body: Arc::new(body),
+                    http_response,
+                },
+            });
+            #[cfg(test)]
+            {
+                self.rebuilds += 1;
+            }
+        }
+        &self
+            .entry
+            .as_ref()
+            .expect("toolsets catalog populated")
+            .snapshot
+    }
+}
+
+fn load_default_toolsets_config() -> hermes_config::GatewayConfig {
+    hermes_config::load_config(None).unwrap_or_default()
+}
+
+fn cached_toolsets_http_response() -> Arc<String> {
+    let (home_dir, ignore_user_config, managed_dir) = active_toolsets_config_scope();
+    let mut cache = TOOLSETS_CATALOG_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Arc::clone(
+        &cache
+            .get_or_load_at(
+                &home_dir,
+                ignore_user_config,
+                managed_dir.as_deref(),
+                std::time::SystemTime::now(),
+                load_default_toolsets_config,
+            )
+            .http_response,
+    )
+}
+
+async fn toolsets_response_body_async() -> Result<Arc<String>, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(cached_toolsets_http_response).await
+}
+
+#[cfg(test)]
 fn toolsets_response_body() -> serde_json::Value {
-    let cfg = hermes_config::load_config(None).unwrap_or_default();
-    toolsets_response_body_for_config(&cfg)
+    let (home_dir, ignore_user_config, managed_dir) = active_toolsets_config_scope();
+    let mut cache = TOOLSETS_CATALOG_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    (*cache
+        .get_or_load_at(
+            &home_dir,
+            ignore_user_config,
+            managed_dir.as_deref(),
+            std::time::SystemTime::now(),
+            load_default_toolsets_config,
+        )
+        .body)
+        .clone()
 }
 
 #[cfg(all(test, unix))]
@@ -906,4 +1080,8 @@ mod catalog_listing_tests {
 #[cfg(test)]
 #[path = "sse_catalog_perf_tests.rs"]
 mod sse_catalog_perf_tests;
+
+#[cfg(test)]
+#[path = "toolsets_catalog_cache_tests.rs"]
+mod toolsets_catalog_cache_tests;
 
