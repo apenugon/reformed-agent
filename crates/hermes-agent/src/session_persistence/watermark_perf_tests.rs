@@ -469,3 +469,80 @@ fn upsert_session_error_propagates_and_evicts_pool() {
     assert!(store.lock_pool().is_none());
     conn.execute_batch("DROP TRIGGER block_upsert").unwrap();
 }
+
+#[test]
+fn evict_watermarks_to_budget_enforces_exact_byte_and_keep_boundaries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionPersistence::new(tmp.path());
+    store.ensure_db().unwrap();
+    let mut guard = store.lock_pool();
+    let pooled = guard.as_mut().unwrap();
+    let mk = |bytes: usize, last_used: u64| PrefixWatermark {
+        messages: vec![PersistedMessage::from_message(&Message::user("m"))],
+        approx_bytes: bytes,
+        max_id: 1,
+        last_used,
+    };
+
+    // Exact byte limit with 2 entries must not evict.
+    pooled
+        .watermarks
+        .insert("a".into(), mk(MAX_WATERMARK_BYTES / 2, 1));
+    pooled.watermarks.insert(
+        "b".into(),
+        mk(MAX_WATERMARK_BYTES - MAX_WATERMARK_BYTES / 2, 2),
+    );
+    pooled.total_watermark_bytes = MAX_WATERMARK_BYTES;
+    pooled.evict_watermarks_to_budget("b");
+    assert_eq!(pooled.watermarks.len(), 2);
+
+    // Over budget with 2 entries evicts the non-kept entry even when kept is older.
+    pooled.total_watermark_bytes = MAX_WATERMARK_BYTES + 1;
+    pooled.evict_watermarks_to_budget("a");
+    assert!(pooled.watermarks.contains_key("a"));
+    assert!(!pooled.watermarks.contains_key("b"));
+
+    // A single entry over budget must not be evicted when len == 1.
+    pooled.total_watermark_bytes = MAX_WATERMARK_BYTES + 1;
+    pooled.evict_watermarks_to_budget("other");
+    assert_eq!(pooled.watermarks.len(), 1);
+}
+
+#[test]
+fn recover_and_fast_path_append_propagate_write_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionPersistence::new(tmp.path());
+    let seed = vec![Message::user("hello")];
+    store
+        .persist_session("rec-err", &seed, Some("gpt-5"), Some("desktop"), None, None)
+        .unwrap();
+    let conn = Connection::open(store.db_path()).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER block_msg_ins BEFORE INSERT ON messages
+         BEGIN SELECT RAISE(ABORT, 'msg insert blocked'); END;",
+    )
+    .unwrap();
+    let err = store
+        .persist_session(
+            "rec-err",
+            &[Message::user("hello"), Message::assistant("next")],
+            Some("gpt-5"),
+            Some("desktop"),
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("msg insert blocked"));
+
+    conn.execute_batch(
+        "DROP TRIGGER block_msg_ins;
+         CREATE TRIGGER block_sess_upd BEFORE UPDATE ON sessions
+         BEGIN SELECT RAISE(ABORT, 'session upd blocked'); END;",
+    )
+    .unwrap();
+    let err = store
+        .recover_local_prompt("rec-err", seed, "more".into(), Some("gpt-5"))
+        .unwrap_err();
+    assert!(err.to_string().contains("session upd blocked"));
+    conn.execute_batch("DROP TRIGGER block_sess_upd").unwrap();
+}
