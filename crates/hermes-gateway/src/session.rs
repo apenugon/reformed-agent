@@ -916,6 +916,15 @@ impl SessionManager {
             .unwrap_or_default()
     }
 
+    /// Return the number of messages stored for a session without cloning its
+    /// transcript.
+    pub async fn message_count(&self, session_id: &str) -> usize {
+        let sessions = self.sessions.read().await;
+        sessions
+            .get(session_id)
+            .map_or(0, |entry| entry.session.messages.len())
+    }
+
     /// Replace all messages for a session.
     pub async fn replace_messages(&self, session_id: &str, messages: Vec<Message>) -> bool {
         let mut sessions = self.sessions.write().await;
@@ -1326,6 +1335,8 @@ fn session_matches_query(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_message_count;
 #[cfg(test)]
 mod tests_privacy;
 #[cfg(test)]
