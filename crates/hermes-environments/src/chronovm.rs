@@ -94,10 +94,7 @@ impl ChronoVmBackend {
             api_key: explicit_or_env(api_key, "CHRONOVM_API_KEY"),
             default_timeout,
             max_output_size,
-            client: Client::builder()
-                .redirect(Policy::none())
-                .build()
-                .map_err(|_| "Failed to initialise ChronoVM HTTP client".to_owned()),
+            client: build_http_client(Client::builder()),
         }
     }
 
@@ -150,6 +147,15 @@ impl ChronoVmBackend {
             .map_err(|_| AgentError::Io("ChronoVM execute response is not valid JSON".into()))?;
         parse_exec_response(data)
     }
+}
+
+/// Builds the ChronoVM HTTP client with redirects disabled so bearer tokens
+/// are never forwarded across redirect hops.
+fn build_http_client(builder: reqwest::ClientBuilder) -> Result<Client, String> {
+    builder
+        .redirect(Policy::none())
+        .build()
+        .map_err(|_| "Failed to initialise ChronoVM HTTP client".to_owned())
 }
 
 /// Uses an explicit value if `Some` (without falling back to the environment
@@ -486,12 +492,14 @@ mod tests {
 
     #[tokio::test]
     async fn client_setup_error_surfaces_as_config_error() {
+        let client = build_http_client(Client::builder().user_agent("\n"));
+        assert!(client.is_err(), "invalid user-agent must fail client build");
         let backend = ChronoVmBackend {
             exec_url: build_exec_url("http://127.0.0.1:1", Some("sbx-1")),
             api_key: Some("cvm_test_key".into()),
             default_timeout: 10,
             max_output_size: 1024,
-            client: Err("Failed to initialise ChronoVM HTTP client".into()),
+            client,
         };
         let err = backend
             .execute_command("echo hi", None, None, false, false)

@@ -3,163 +3,23 @@
 
 #![cfg(feature = "chronovm")]
 
-use std::collections::BTreeMap;
+mod chronovm_edge_support;
+
 use std::time::Duration;
 
+#[cfg(unix)]
+use chronovm_edge_support::spawn_sh_fixture;
+use chronovm_edge_support::{
+    assert_exec_request, backend, respond, respond_chunked, respond_with_delay,
+};
 use hermes_config::{TerminalBackendType, TerminalConfig};
 use hermes_core::{AgentError, TerminalBackend};
 use hermes_environments::chronovm::ChronoVmBackend;
 use hermes_environments::BackendManager;
-use reqwest::Url;
-#[cfg(unix)]
-use serde_json::json;
-use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-#[cfg(unix)]
-use tokio::process::Command;
-use tokio::time::timeout;
-
-struct Request {
-    method: String,
-    url: Url,
-    headers: BTreeMap<String, String>,
-    body: Vec<u8>,
-}
-
-async fn read_request(stream: &mut BufReader<tokio::net::TcpStream>) -> Request {
-    let mut line = String::new();
-    stream.read_line(&mut line).await.unwrap();
-    let mut request_line = line.split_whitespace();
-    let method = request_line.next().unwrap().to_owned();
-    let url = Url::parse(&format!("http://fixture{}", request_line.next().unwrap())).unwrap();
-
-    let mut headers = BTreeMap::new();
-    loop {
-        line.clear();
-        assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
-        if line == "\r\n" {
-            break;
-        }
-        let (name, value) = line.split_once(':').unwrap();
-        headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
-    }
-    let size = headers
-        .get("content-length")
-        .map_or(0, |size| size.parse().unwrap());
-    let mut body = vec![0; size];
-    stream.read_exact(&mut body).await.unwrap();
-    Request {
-        method,
-        url,
-        headers,
-        body,
-    }
-}
-
-async fn respond(listener: &TcpListener, status: &str, response: &str) -> Request {
-    respond_with_delay(listener, status, response, Duration::ZERO).await
-}
-
-async fn respond_with_delay(
-    listener: &TcpListener,
-    status: &str,
-    response: &str,
-    delay: Duration,
-) -> Request {
-    timeout(Duration::from_secs(5), async {
-        let (socket, _) = listener.accept().await.unwrap();
-        let mut stream = BufReader::new(socket);
-        let req = read_request(&mut stream).await;
-        if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
-        }
-        let http = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
-            response.len(),
-        );
-        let _ = stream.get_mut().write_all(http.as_bytes()).await;
-        req
-    })
-    .await
-    .expect("stub request deadline")
-}
-
-async fn respond_chunked(listener: &TcpListener, status: &str, chunks: &[&str]) -> Request {
-    timeout(Duration::from_secs(5), async {
-        let (socket, _) = listener.accept().await.unwrap();
-        let mut stream = BufReader::new(socket);
-        let req = read_request(&mut stream).await;
-        let head = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
-        );
-        let _ = stream.get_mut().write_all(head.as_bytes()).await;
-        for chunk in chunks {
-            let frame = format!("{:x}\r\n{chunk}\r\n", chunk.len());
-            if stream.get_mut().write_all(frame.as_bytes()).await.is_err() {
-                break;
-            }
-        }
-        let _ = stream.get_mut().write_all(b"0\r\n\r\n").await;
-        req
-    })
-    .await
-    .expect("stub chunked deadline")
-}
-
-/// Accepts one `/exec` HTTP request on `listener` and executes its `command`
-/// locally with `sh -c` in `cwd` so Unix tests verify the exact in-sandbox
-/// shell logic (paged reads, relative/atomic writes, failed cd) offline.
-#[cfg(unix)]
-async fn respond_by_running_sh_in(
-    listener: &TcpListener,
-    cwd: &std::path::Path,
-) -> (Request, usize) {
-    timeout(Duration::from_secs(5), async {
-        let (socket, _) = listener.accept().await.unwrap();
-        let mut stream = BufReader::new(socket);
-        let req = read_request(&mut stream).await;
-        let req_json: Value = serde_json::from_slice(&req.body).unwrap();
-        let cmd = req_json["command"].as_str().unwrap();
-        let out = Command::new("sh")
-            .args(["-c", cmd])
-            .current_dir(cwd)
-            .kill_on_drop(true)
-            .output()
-            .await
-            .unwrap();
-        let payload = json!({
-            "daemon": {
-                "exit_code": out.status.code().unwrap_or(1),
-                "clean_stdout": String::from_utf8_lossy(&out.stdout),
-                "stderr": String::from_utf8_lossy(&out.stderr),
-            }
-        })
-        .to_string();
-        let payload_len = payload.len();
-        let http = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {payload_len}\r\nConnection: close\r\n\r\n{payload}",
-        );
-        stream.get_mut().write_all(http.as_bytes()).await.unwrap();
-        (req, payload_len)
-    })
-    .await
-    .expect("stub sh deadline")
-}
-
-fn backend(listener: &TcpListener, max_output_size: usize) -> ChronoVmBackend {
-    let address = listener.local_addr().unwrap();
-    ChronoVmBackend::new(
-        Some(format!("http://{address}")),
-        Some("cvm_fixture_secret_key".into()),
-        Some("sbx-attached-1".into()),
-        15,
-        max_output_size,
-    )
-}
 
 #[tokio::test]
-async fn executes_nested_and_flat_exit_codes_and_redacts_secret_from_command() {
+async fn executes_nested_daemon_exit_codes_and_forwards_workdir() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backend = backend(&listener, 1024);
 
@@ -176,19 +36,7 @@ async fn executes_nested_and_flat_exit_codes_and_redacts_secret_from_command() {
             r#"{"daemon":{"exit_code":7,"clean_stdout":"nested-nonzero","stderr":"err"}}"#,
         )
         .await;
-        let r3 = respond(
-            &listener,
-            "200 OK",
-            r#"{"exit_code":0,"stdout":"flat-zero\n","stderr":""}"#,
-        )
-        .await;
-        let r4 = respond(
-            &listener,
-            "200 OK",
-            r#"{"exit_code":42,"stdout":"flat-nonzero","stderr":"boom"}"#,
-        )
-        .await;
-        vec![r1, r2, r3, r4]
+        [r1, r2]
     });
 
     let o1 = backend
@@ -206,41 +54,55 @@ async fn executes_nested_and_flat_exit_codes_and_redacts_secret_from_command() {
         (7, "nested-nonzero", "err")
     );
 
-    let o3 = backend
-        .execute_command("echo flat", None, None, false, false)
-        .await
-        .unwrap();
-    assert_eq!((o3.exit_code, o3.stdout.as_str()), (0, "flat-zero\n"));
-
-    let o4 = backend
-        .execute_command("exit 42", None, None, false, false)
-        .await
-        .unwrap();
-    assert_eq!(
-        (o4.exit_code, o4.stdout.as_str(), o4.stderr.as_str()),
-        (42, "flat-nonzero", "boom")
-    );
-
-    let reqs = server.await.unwrap();
-    for req in &reqs {
-        assert_eq!(req.method, "POST");
-        assert_eq!(req.url.path(), "/edge/v1/sandboxes/sbx-attached-1/exec");
-        assert_eq!(
-            req.headers["authorization"],
-            "Bearer cvm_fixture_secret_key"
-        );
-        let body: Value = serde_json::from_slice(&req.body).unwrap();
-        assert!(!body["command"]
-            .as_str()
-            .unwrap()
-            .contains("cvm_fixture_secret_key"));
-    }
-    let first_body: Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    let [r1, r2] = server.await.unwrap();
+    let first_body = assert_exec_request(&r1);
     assert_eq!(first_body["timeout_secs"], 9);
     assert_eq!(
         first_body["command"],
         "cd /workspace || exit $?\necho nested"
     );
+    assert_exec_request(&r2);
+}
+
+#[tokio::test]
+async fn executes_flat_exit_codes_and_redacts_secret_from_command() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend = backend(&listener, 1024);
+
+    let server = tokio::spawn(async move {
+        let r1 = respond(
+            &listener,
+            "200 OK",
+            r#"{"exit_code":0,"stdout":"flat-zero\n","stderr":""}"#,
+        )
+        .await;
+        let r2 = respond(
+            &listener,
+            "200 OK",
+            r#"{"exit_code":42,"stdout":"flat-nonzero","stderr":"boom"}"#,
+        )
+        .await;
+        [r1, r2]
+    });
+
+    let o1 = backend
+        .execute_command("echo flat", None, None, false, false)
+        .await
+        .unwrap();
+    assert_eq!((o1.exit_code, o1.stdout.as_str()), (0, "flat-zero\n"));
+
+    let o2 = backend
+        .execute_command("exit 42", None, None, false, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        (o2.exit_code, o2.stdout.as_str(), o2.stderr.as_str()),
+        (42, "flat-nonzero", "boom")
+    );
+
+    for req in server.await.unwrap() {
+        assert_exec_request(&req);
+    }
 }
 
 #[tokio::test]
@@ -277,7 +139,6 @@ async fn enforces_output_limits_and_accepts_heavily_escaped_output() {
             r#"{"daemon":{"exit_code":2,"clean_stdout":"abcdefg😀xyz","stderr":"123456789"}}"#,
         )
         .await;
-        // 10 NULs expand to 60 JSON bytes (6x max_output_size) and must still fit.
         let escaped = format!(
             r#"{{"daemon":{{"exit_code":0,"clean_stdout":"{}","stderr":""}}}}"#,
             r"\u0000".repeat(10)
@@ -289,17 +150,21 @@ async fn enforces_output_limits_and_accepts_heavily_escaped_output() {
         .execute_command("noisy", None, None, false, false)
         .await
         .unwrap();
-    assert_eq!(output.exit_code, 2);
-    assert_eq!(output.stdout, "abcdefg");
-    assert_eq!(output.stderr, "123");
+    assert_eq!(
+        (
+            output.exit_code,
+            output.stdout.as_str(),
+            output.stderr.as_str()
+        ),
+        (2, "abcdefg", "123")
+    );
     assert!(output.stdout.len() + output.stderr.len() <= 10);
 
     let esc_out = backend
         .execute_command("nuls", None, None, false, false)
         .await
         .unwrap();
-    assert_eq!(esc_out.exit_code, 0);
-    assert_eq!(esc_out.stdout.len(), 10);
+    assert_eq!((esc_out.exit_code, esc_out.stdout.len()), (0, 10));
 
     server.await.unwrap();
 }
@@ -393,13 +258,7 @@ async fn paged_read_selects_in_sandbox_and_ignores_outside_invalid_utf8() {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backend = backend(&listener, 1024);
-    let cwd = dir.path().to_path_buf();
-
-    let server = tokio::spawn(async move {
-        let (_, page_len) = respond_by_running_sh_in(&listener, &cwd).await;
-        let (_, _) = respond_by_running_sh_in(&listener, &cwd).await;
-        page_len
-    });
+    let server = spawn_sh_fixture(listener, dir.path().to_path_buf(), 2);
 
     let page = backend
         .read_file(large_path.to_str().unwrap(), Some(400), Some(3))
@@ -414,10 +273,11 @@ async fn paged_read_selects_in_sandbox_and_ignores_outside_invalid_utf8() {
     assert!(matches!(bad_utf8, AgentError::Io(_)));
     assert!(bad_utf8.to_string().contains("UTF-8"));
 
-    let page_len = server.await.unwrap();
+    let sizes = server.await.unwrap();
     assert!(
-        page_len < 512,
-        "expected small page transfer, got {page_len} bytes"
+        sizes[0] < 512,
+        "expected small page transfer, got {} bytes",
+        sizes[0]
     );
 }
 
@@ -433,13 +293,7 @@ async fn unpaged_and_zero_limit_reads_preserve_text_and_failures() {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backend = backend(&listener, 1024);
-    let cwd = dir.path().to_path_buf();
-
-    let server = tokio::spawn(async move {
-        for _ in 0..4 {
-            let _ = respond_by_running_sh_in(&listener, &cwd).await;
-        }
-    });
+    let server = spawn_sh_fixture(listener, dir.path().to_path_buf(), 4);
 
     let exact = backend
         .read_file(exact_path.to_str().unwrap(), None, None)
@@ -453,17 +307,18 @@ async fn unpaged_and_zero_limit_reads_preserve_text_and_failures() {
         .unwrap();
     assert!(zero.is_empty());
 
-    let missing_zero = backend
-        .read_file(missing_path.to_str().unwrap(), Some(0), Some(0))
-        .await
-        .unwrap_err();
-    assert!(matches!(missing_zero, AgentError::Io(_)));
-
-    let missing_page = backend
-        .read_file(missing_path.to_str().unwrap(), Some(0), Some(2))
-        .await
-        .unwrap_err();
-    assert!(matches!(missing_page, AgentError::Io(_)));
+    assert!(matches!(
+        backend
+            .read_file(missing_path.to_str().unwrap(), Some(0), Some(0))
+            .await,
+        Err(AgentError::Io(_))
+    ));
+    assert!(matches!(
+        backend
+            .read_file(missing_path.to_str().unwrap(), Some(0), Some(2))
+            .await,
+        Err(AgentError::Io(_))
+    ));
 
     server.await.unwrap();
 }
@@ -477,13 +332,7 @@ async fn writes_nested_and_relative_files_and_checks_existence() {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backend = backend(&listener, 1024);
-    let cwd = dir.path().to_path_buf();
-
-    let server = tokio::spawn(async move {
-        for _ in 0..4 {
-            let _ = respond_by_running_sh_in(&listener, &cwd).await;
-        }
-    });
+    let server = spawn_sh_fixture(listener, dir.path().to_path_buf(), 4);
 
     backend
         .write_file(out_path.to_str().unwrap(), "hello 'world'\n")
@@ -537,13 +386,7 @@ async fn failed_write_preserves_original_bytes_and_failed_cd_aborts() {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backend = backend(&listener, 1024);
-    let cwd = dir.path().to_path_buf();
-
-    let server = tokio::spawn(async move {
-        for _ in 0..2 {
-            let _ = respond_by_running_sh_in(&listener, &cwd).await;
-        }
-    });
+    let server = spawn_sh_fixture(listener, dir.path().to_path_buf(), 2);
 
     let fail_write = backend
         .write_file(protected_path.to_str().unwrap(), "corrupted")
@@ -584,15 +427,13 @@ async fn rejects_unsupported_background_pty_and_bad_config_without_local_fallbac
         .execute_command("echo hi", None, None, true, false)
         .await
         .unwrap_err();
-    assert!(matches!(bg_err, AgentError::Config(_)), "{bg_err:?}");
-    assert!(bg_err.to_string().contains("background"));
+    assert!(matches!(bg_err, AgentError::Config(_)) && bg_err.to_string().contains("background"));
 
     let pty_err = backend
         .execute_command("echo hi", None, None, false, true)
         .await
         .unwrap_err();
-    assert!(matches!(pty_err, AgentError::Config(_)), "{pty_err:?}");
-    assert!(pty_err.to_string().contains("pty"));
+    assert!(matches!(pty_err, AgentError::Config(_)) && pty_err.to_string().contains("pty"));
 
     let no_id = ChronoVmBackend::new(
         Some("http://127.0.0.1:1".into()),
@@ -605,8 +446,10 @@ async fn rejects_unsupported_background_pty_and_bad_config_without_local_fallbac
         .execute_command("echo hi", None, None, false, false)
         .await
         .unwrap_err();
-    assert!(matches!(id_err, AgentError::Config(_)));
-    assert!(id_err.to_string().contains("CHRONOVM_SANDBOX_ID"));
+    assert!(
+        matches!(id_err, AgentError::Config(_))
+            && id_err.to_string().contains("CHRONOVM_SANDBOX_ID")
+    );
     assert!(!id_err.to_string().contains("cvm_super_secret_token"));
 
     let bad = ChronoVmBackend::new(
@@ -621,8 +464,10 @@ async fn rejects_unsupported_background_pty_and_bad_config_without_local_fallbac
         .execute_command("echo hi", None, None, false, false)
         .await
         .unwrap_err();
-    assert!(matches!(url_err, AgentError::Config(_)));
-    assert!(!url_err.to_string().contains("cvm_super_secret_token"));
+    assert!(
+        matches!(url_err, AgentError::Config(_))
+            && !url_err.to_string().contains("cvm_super_secret_token")
+    );
 
     let manager = BackendManager::new(TerminalConfig {
         backend: TerminalBackendType::ChronoVm,
