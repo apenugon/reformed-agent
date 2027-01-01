@@ -86,15 +86,20 @@ fn line_contains_field(line: &str, needle: &str) -> bool {
 // an error. Only count a whole field in a successful read. If the user supplied
 // a numeric record identifier, it must appear on the same line.
 fn read_contains_requested_value(user: &str, answer: &str, result: &str) -> bool {
-    let mut prev_quantifier = false;
+    let mut prev_output_verb = false;
+    let mut prev_output_quant = false;
     let mut ids = Vec::new();
     for raw in user.split_whitespace() {
         let tok = raw.trim_matches(|c: char| c.is_ascii_punctuation());
-        let is_quant = matches!(tok.to_ascii_lowercase().as_str(), "only" | "just");
-        if !prev_quantifier && !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit()) {
+        let lower = tok.to_ascii_lowercase();
+        if !prev_output_quant && !tok.is_empty() && tok.bytes().all(|b| b.is_ascii_digit()) {
             ids.push(tok);
         }
-        prev_quantifier = is_quant;
+        prev_output_quant = prev_output_verb && matches!(lower.as_str(), "only" | "just");
+        prev_output_verb = matches!(
+            lower.as_str(),
+            "answer" | "reply" | "return" | "output" | "respond" | "with"
+        );
     }
     if ids.len() > 1 {
         return false;
@@ -167,7 +172,7 @@ fn requested_read_paths(
         if trimmed.starts_with('*') && !trimmed.ends_with('*') {
             continue;
         }
-        let raw = token.as_str().trim_matches(['(', '[', '*', '?', '!']);
+        let raw = trimmed.trim_matches(['(', '[', '*', '?', '!']);
         let Some(name) = normalize_evidence_path_token(raw) else {
             continue;
         };

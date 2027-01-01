@@ -410,19 +410,27 @@ fn linked_read_sources<'a>(
 }
 
 fn line_has_other_key(line: &str, answer: &str, keys: &[String]) -> bool {
+    let want_num = keys.iter().any(|k| k.bytes().all(|b| b.is_ascii_digit()));
+    let want_code = keys.iter().any(|k| is_lookup_code_key(k));
     line.split(|c: char| c.is_whitespace() || matches!(c, ',' | '|' | '=' | ':'))
         .map(|f| f.trim_matches(['"', '\'']))
         .any(|f| {
             !f.is_empty()
                 && f != answer
-                && (is_lookup_code_key(f) || f.bytes().all(|b| b.is_ascii_digit()))
+                && ((want_code && is_lookup_code_key(f))
+                    || (want_num && f.bytes().all(|b| b.is_ascii_digit())))
                 && !keys.iter().any(|k| k.eq_ignore_ascii_case(f))
         })
 }
 
 fn linked_report_matches_answer(text: &str, answer: &str, keys: &[String]) -> bool {
-    text.lines()
-        .any(|line| line_contains_field(line, answer) && !line_has_other_key(line, answer, keys))
+    let has_direct_row = text.lines().any(|line| {
+        line_contains_field(line, answer) && keys.iter().any(|k| mentions_lookup_key(line, k))
+    });
+    has_direct_row
+        || text.lines().any(|line| {
+            line_contains_field(line, answer) && !line_has_other_key(line, answer, keys)
+        })
 }
 
 fn linked_read_call_idx(ctx: &ReadMatchCtx<'_>, record: &ReadRecord) -> Option<usize> {

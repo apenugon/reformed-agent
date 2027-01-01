@@ -458,15 +458,29 @@ mod requested_read_tests {
 
         let alpha_prompt = "Use read_file on /work/index.txt for CASE412. Read the report it points to. Return only the code.";
         let mut alpha_row = lookup(alpha_prompt, "/work/index.txt", "CASE412=/work/a.txt\n");
-        alpha_row.extend(read("r2", "/work/a.txt", "CASE412,CEDAR\nCASE413,MAPLE\n"));
+        alpha_row.extend(read(
+            "r2",
+            "/work/a.txt",
+            "CASE412,7,CEDAR\nCASE413,MAPLE\n",
+        ));
         assert!(retry(&alpha_row, "MAPLE"));
         assert!(!retry(&alpha_row, "CEDAR"));
 
-        let emph = lookup(
+        let mut emph = lookup(
             "Use read_file on colours.txt and **selection.txt**. Return only the colour.",
             "colours.txt",
             "west=BLUE\n",
         );
         assert!(retry(&emph, "BLUE"));
+        emph.extend(read("r2", "selection.txt", "side=west\n"));
+        assert!(!retry(&emph, "BLUE"));
+
+        let just_id = lookup(
+            "Use read_file on stock.tsv to look up just 71. Return only the code.",
+            "stock.tsv",
+            "17,RED\n71,AMBER\n",
+        );
+        assert!(retry(&just_id, "RED"));
+        assert!(!retry(&just_id, "AMBER"));
     }
 }
