@@ -115,7 +115,7 @@ pub fn persist_gateway_result<'a>(
 }
 
 const MAX_WATERMARK_SESSIONS: usize = 64;
-const MAX_WATERMARK_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WATERMARK_BYTES: usize = 16_777_216;
 
 type WatermarkUpdates = Vec<(String, WatermarkUpdate)>;
 

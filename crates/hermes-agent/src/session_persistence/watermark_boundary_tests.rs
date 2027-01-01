@@ -317,13 +317,14 @@ fn evict_watermarks_to_budget_enforces_exact_byte_and_keep_boundaries() {
 }
 
 #[test]
-fn upsert_recover_and_fast_path_append_propagate_write_errors() {
+fn upsert_and_recover_propagate_write_errors() {
     let tmp = tempfile::tempdir().unwrap();
     let store = SessionPersistence::new(tmp.path());
     let seed = vec![Message::user("hello")];
     store
         .persist_session("rec-err", &seed, Some("gpt-5"), Some("desktop"), None, None)
         .unwrap();
+
     let conn = Connection::open(store.db_path()).unwrap();
     conn.execute_batch(
         "CREATE TRIGGER block_upsert BEFORE INSERT ON sessions
@@ -337,10 +338,37 @@ fn upsert_recover_and_fast_path_append_propagate_write_errors() {
 
     conn.execute_batch(
         "DROP TRIGGER block_upsert;
-         CREATE TRIGGER block_msg_ins BEFORE INSERT ON messages
-         BEGIN SELECT RAISE(ABORT, 'msg insert blocked'); END;",
+         CREATE TRIGGER block_sess_upd BEFORE UPDATE ON sessions
+         BEGIN SELECT RAISE(ABORT, 'session upd blocked'); END;",
     )
     .unwrap();
+    let err = store
+        .recover_local_prompt("rec-err", seed, "more".into(), Some("gpt-5"))
+        .unwrap_err();
+    assert!(err.to_string().contains("session upd blocked"));
+    conn.execute_batch("DROP TRIGGER block_sess_upd").unwrap();
+}
+
+#[test]
+fn fast_path_append_and_desktop_result_propagate_write_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SessionPersistence::new(tmp.path());
+    let seed = vec![Message::user("hello")];
+    store
+        .persist_session("rec-err", &seed, Some("gpt-5"), Some("desktop"), None, None)
+        .unwrap();
+
+    // Create trigger on the pooled connection so data_version stays unchanged and fast-path append runs.
+    store
+        .lock_pool()
+        .as_mut()
+        .unwrap()
+        .conn
+        .execute_batch(
+            "CREATE TRIGGER block_msg_ins BEFORE INSERT ON messages
+             BEGIN SELECT RAISE(ABORT, 'msg insert blocked'); END;",
+        )
+        .unwrap();
     let err = store
         .persist_session(
             "rec-err",
@@ -353,17 +381,22 @@ fn upsert_recover_and_fast_path_append_propagate_write_errors() {
         .unwrap_err();
     assert!(err.to_string().contains("msg insert blocked"));
 
+    let conn = Connection::open(store.db_path()).unwrap();
     conn.execute_batch(
         "DROP TRIGGER block_msg_ins;
-         CREATE TRIGGER block_sess_upd BEFORE UPDATE ON sessions
-         BEGIN SELECT RAISE(ABORT, 'session upd blocked'); END;",
+         CREATE TRIGGER block_model_cfg BEFORE UPDATE OF model_config ON sessions
+         BEGIN SELECT RAISE(ABORT, 'prompt settings blocked'); END;",
     )
     .unwrap();
+    let result = AgentResult {
+        messages: vec![Message::system("sys"), Message::user("hi")],
+        ..AgentResult::default()
+    };
     let err = store
-        .recover_local_prompt("rec-err", seed, "more".into(), Some("gpt-5"))
+        .persist_desktop_result("desk-err", &result, "gpt-5".into())
         .unwrap_err();
-    assert!(err.to_string().contains("session upd blocked"));
-    conn.execute_batch("DROP TRIGGER block_sess_upd").unwrap();
+    assert!(err.to_string().contains("prompt settings blocked"));
+    conn.execute_batch("DROP TRIGGER block_model_cfg").unwrap();
 }
 
 #[test]
