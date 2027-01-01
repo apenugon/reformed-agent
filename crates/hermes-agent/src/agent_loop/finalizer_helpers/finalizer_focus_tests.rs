@@ -302,4 +302,63 @@ mod finalizer_focus_tests {
         ));
         assert!(!retry(&indexed, "CEDAR"));
     }
+
+    #[test]
+    fn malformed_or_failed_search_and_unknown_conditions_still_retry() {
+        let prompt = "Use search_files with pattern CASE412. Use read_file on the report it points to. Reply with just the uppercase code.";
+        let hit = json!({"result": "CASE412 points to /work/report-b.txt"});
+        let mut unscoped = vec![Message::user(prompt)];
+        unscoped.extend(search("s1", "CASE412", None, hit.clone()));
+        unscoped.extend(read("r1", "/work/report-b.txt", "result=ACORN\n"));
+        assert!(!retry(&unscoped, "ACORN"));
+
+        for failed in [
+            json!({"status": "failed"}),
+            json!({"success": false}),
+            json!({"error": "denied"}),
+        ] {
+            let mut bad = vec![Message::user(prompt)];
+            bad.extend(search("s1", "CASE412", None, failed));
+            bad.extend(read("r1", "/work/report-b.txt", "result=ACORN\n"));
+            assert!(retry(&bad, "ACORN"));
+        }
+
+        // Unpaired search call id and malformed search arguments are ignored.
+        let mut unpaired = vec![Message::user(prompt)];
+        unpaired.extend(search("s1", "CASE412", None, hit));
+        unpaired[2].tool_call_id = Some("other".into());
+        unpaired.extend(read("r1", "/work/report-b.txt", "result=ACORN\n"));
+        assert!(retry(&unpaired, "ACORN"));
+
+        let bad_args = vec![
+            Message::user(prompt),
+            Message::assistant_with_tool_calls(
+                None,
+                vec![ToolCall {
+                    id: "s1".into(),
+                    function: FunctionCall {
+                        name: "search_files".into(),
+                        arguments: "{".into(),
+                    },
+                    extra_content: None,
+                }],
+            ),
+            Message::tool_result_with_name(
+                "s1",
+                "search_files",
+                r#"{"result":"/work/report-b.txt"}"#,
+            ),
+        ];
+        let mut bad_args_full = bad_args;
+        bad_args_full.extend(read("r1", "/work/report-b.txt", "result=ACORN\n"));
+        assert!(retry(&bad_args_full, "ACORN"));
+
+        // Unfamiliar `if` condition must not allow a fallback without both files.
+        let unfamiliar = lookup(
+            "Use read_file on live.cfg. If outdated, read old.cfg. Return only the region.",
+            "live.cfg",
+            "region=NORTH",
+        );
+        assert!(retry(&unfamiliar, "NORTH"));
+    }
 }

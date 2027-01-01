@@ -294,24 +294,20 @@ fn linked_read_supported(
 ) -> bool {
     let mut sources: Vec<(usize, &str)> = Vec::new();
     for scope in search_scopes {
-        let scoped: Vec<_> = searches
-            .iter()
-            .filter(|s| s.path.as_ref() == Some(scope))
-            .collect();
-        if scoped.is_empty() {
-            return false;
-        }
-        sources.extend(scoped.into_iter().map(|s| (s.result_idx, s.text.as_str())));
+        sources.extend(
+            searches
+                .iter()
+                .filter(|s| s.path.as_ref() == Some(scope))
+                .map(|s| (s.result_idx, s.text.as_str())),
+        );
     }
     if search_scopes.is_empty() {
         sources.extend(searches.iter().map(|s| (s.result_idx, s.text.as_str())));
     }
     for token in read_targets {
-        if let Some(records) = reads.get(&root.join(token)) {
-            for record in records {
-                if let ReadEvidence::Text(result_idx, text) = &record.evidence {
-                    sources.push((*result_idx, text.as_str()));
-                }
+        for record in reads.get(&root.join(token)).into_iter().flatten() {
+            if let ReadEvidence::Text(result_idx, text) = &record.evidence {
+                sources.push((*result_idx, text.as_str()));
             }
         }
     }
