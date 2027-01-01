@@ -272,11 +272,50 @@ fn match_conditional_read(
     conditional_read_supported(user, first, next, ev(first), ev(next), cite_file, answer)
 }
 
+struct ReadMatchCtx<'a> {
+    user: &'a str,
+    value: Option<&'a str>,
+    answer: &'a str,
+    cite_file: bool,
+    needs_search: bool,
+    root: &'a Path,
+}
+
+fn finalize_read_target_match(
+    ctx: &ReadMatchCtx<'_>,
+    read_targets: &[String],
+    reads: &HashMap<PathBuf, Vec<ReadRecord>>,
+    searches: &[SearchRecord],
+    search_scopes: &[PathBuf],
+) -> bool {
+    let Some((matched_call, cited, structured)) =
+        evaluate_read_targets(read_targets, reads, ctx.root, ctx.cite_file, ctx.answer)
+    else {
+        return false;
+    };
+    if let Some(call_idx) = matched_call {
+        return !ctx.needs_search || searches_precede_call(searches, search_scopes, call_idx);
+    }
+    if cited && !structured && !ctx.needs_search {
+        return true;
+    }
+    ctx.value.is_some()
+        && requests_linked_read(ctx.user, read_targets, ctx.needs_search)
+        && linked_read_supported(
+            reads,
+            read_targets,
+            searches,
+            search_scopes,
+            ctx.needs_search,
+            ctx.root,
+        )
+}
+
 // Match a read to its result in this turn. A reply can cite the requested
 // file by name, or give just the value the user requested from it.
 fn answer_matches_requested_read(messages: &[Message], answer: &str, anchors: &[String]) -> bool {
     let user = latest_real_user_content(messages).unwrap_or_default();
-    let cite_file = anchors == ["read_file"];
+    let cite_file = anchors.iter().any(|a| a == "read_file");
     let value = requested_read_value(&user, answer);
     if !cite_file && value.is_none() {
         return false;
@@ -299,28 +338,15 @@ fn answer_matches_requested_read(messages: &[Message], answer: &str, anchors: &[
             return ok;
         }
     }
-    let Some((matched_call, cited, structured)) =
-        evaluate_read_targets(&read_targets, &reads, &root, cite_file, answer)
-    else {
-        return false;
+    let ctx = ReadMatchCtx {
+        user: &user,
+        value,
+        answer,
+        cite_file,
+        needs_search: !search_scopes.is_empty() || anchors.iter().any(|a| a == "search_files"),
+        root: &root,
     };
-    let needs_search = !search_scopes.is_empty() || anchors.iter().any(|a| a == "search_files");
-    if let Some(call_idx) = matched_call {
-        return !needs_search || searches_precede_call(&searches, &search_scopes, call_idx);
-    }
-    if cited && !structured && !needs_search {
-        return true;
-    }
-    value.is_some()
-        && requests_linked_read(&user, &read_targets, needs_search)
-        && linked_read_supported(
-            &reads,
-            &read_targets,
-            &searches,
-            &search_scopes,
-            needs_search,
-            &root,
-        )
+    finalize_read_target_match(&ctx, &read_targets, &reads, &searches, &search_scopes)
 }
 
 fn finalizer_task_focus_requires_retry(

@@ -453,11 +453,41 @@ mod finalizer_focus_tests {
         );
         assert!(!retry(&plain, "AMBER"));
 
-        // Windows os error 3 + tail-read prefix + non-concise cite_file fallback.
+        // Windows os error 3 + tail-read prefix + non-concise cite_file fallback + chunked branch.
         let fb_prompt = "Try read_file on sub/live.cfg first. Only if missing, read old.cfg. Explain the region.";
         let mut fb = lookup(fb_prompt, "sub/live.cfg", "");
         fb[2].content = Some(json!({"error": "Tool execution failed: Failed to read file 'sub/live.cfg': The system cannot find the path specified. (os error 3)"}).to_string());
         fb.extend(read("backup", "old.cfg", "region=SOUTH"));
         assert!(!retry(&fb, "From old.cfg: SOUTH."));
+    }
+
+    #[test]
+    fn chunked_fallback_and_escaped_abs_paths_succeed() {
+        let chunked_prompt =
+            "Try read_file on live.cfg first. Only if missing, read old.cfg. Return only the region.";
+        let mut chunked = lookup(chunked_prompt, "live.cfg", "header=1");
+        chunked.extend(read("chunk2", "live.cfg", "region=NORTH"));
+        assert!(!retry(&chunked, "NORTH"));
+
+        // JSON-escaped Windows backslashes and relative read_file matching root-joined absolute path.
+        let root = std::env::var_os("TERMINAL_CWD")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().expect("cwd"));
+        let abs = root
+            .join("report-b.txt")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let idx_prompt =
+            "Use read_file on index.json. Read the report it points to. Return only the code.";
+        for body in [
+            json!({"report": abs}).to_string(),
+            json!({"report": root.join("report-b.txt").to_string_lossy().replace('/', "\\")})
+                .to_string(),
+        ] {
+            let mut m = lookup(idx_prompt, "index.json", "");
+            m[2].content = Some(body);
+            m.extend(read("r2", "report-b.txt", "result=CEDAR"));
+            assert!(!retry(&m, "CEDAR"));
+        }
     }
 }

@@ -257,17 +257,20 @@ fn branch_reads_satisfy(
     if records.is_empty() {
         return false;
     }
-    let all_matching = records.iter().all(|r| {
-        matches!(r.evidence, ReadEvidence::Matching(start) if after_idx.is_none_or(|m| start > m))
+    let all_ordered_text = records.iter().all(|r| {
+        matches!(
+            r.evidence,
+            ReadEvidence::Matching(start) | ReadEvidence::Text(start, _, _)
+                if after_idx.is_none_or(|m| start > m)
+        )
     });
-    if all_matching {
-        return true;
+    if !all_ordered_text {
+        return false;
     }
-    cite_file
-        && names_read_file(answer, token)
-        && records.iter().all(|r| {
-            matches!(r.evidence, ReadEvidence::Text(start, _, _) if after_idx.is_none_or(|m| start > m))
-        })
+    records
+        .iter()
+        .any(|r| matches!(r.evidence, ReadEvidence::Matching(_)))
+        || (cite_file && names_read_file(answer, token))
 }
 
 // No condition means both files are required. An unfamiliar condition must
@@ -350,16 +353,19 @@ fn requests_linked_read(user: &str, read_targets: &[String], needs_search: bool)
 fn mentions_delimited_path(text: &str, needle: &str) -> bool {
     text.match_indices(needle).any(|(at, _)| {
         let before = text[..at].trim_end_matches(['`', '\'', '"', '(', '[', '*']);
-        let after = text[at + needle.len()..]
-            .trim_start_matches(['`', '\'', '"', ')', ']', ',', ';', ':', '.', '?', '!', '*']);
+        let after = text[at + needle.len()..].trim_start_matches(['`', '\'', '"', '*', ')']);
         let before_ok = before
             .chars()
             .next_back()
             .is_none_or(|c| c.is_whitespace() || matches!(c, '=' | ',' | ':' | ';'));
-        let after_ok = after
-            .chars()
-            .next()
-            .is_none_or(|c| c.is_whitespace() || matches!(c, ',' | ';' | '}' | ']'));
+        let after_ok =
+            after.chars().next().is_none_or(|c| {
+                c.is_whitespace() || matches!(c, ',' | ';' | '|' | '}' | ']' | ')')
+            }) || after
+                .trim_start_matches(['.', '?', '!', ':'])
+                .chars()
+                .next()
+                .is_none_or(char::is_whitespace);
         before_ok && after_ok
     })
 }
@@ -370,13 +376,16 @@ fn source_mentions_path(
     raw_path: &str,
     root: &Path,
 ) -> bool {
-    let norm_text = text.replace('\\', "/");
+    let norm_text = text.replace("\\\\", "/").replace('\\', "/");
     let norm_raw = raw_path.replace('\\', "/");
     let stripped = norm_raw.strip_prefix("./").unwrap_or(&norm_raw);
-    let dotted = format!("./{stripped}");
-    let mut owned = vec![dotted];
+    let joined = root.join(raw_path);
+    let mut owned = vec![
+        format!("./{stripped}"),
+        joined.to_string_lossy().replace('\\', "/"),
+    ];
     for base in [Some(root), source_dir].into_iter().flatten() {
-        if let Ok(rel) = root.join(raw_path).strip_prefix(base) {
+        if let Ok(rel) = joined.strip_prefix(base) {
             let rel_s = rel.to_string_lossy().replace('\\', "/");
             if !rel_s.is_empty() {
                 owned.push(format!("./{rel_s}"));
